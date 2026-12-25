@@ -25,6 +25,7 @@ import com.saik.expensemanager.data.model.Account
 import com.saik.expensemanager.data.model.BudgetBook
 import com.saik.expensemanager.data.model.Category
 import com.saik.expensemanager.data.model.Transaction
+import com.saik.expensemanager.data.model.isBalanceCorrection
 import com.saik.expensemanager.ui.screens.CategoryUtils
 import com.saik.expensemanager.util.CurrencyUtils
 import java.text.SimpleDateFormat
@@ -351,7 +352,7 @@ fun TransactionCard(
                         // Fee-waiver eligibility indicator
                         val isFeeWaiverEligible = remember(tx, acc) {
                             acc?.isCreditCard == true && acc.trackFeeWaiver && (
-                                (tx.type == "EXPENSE" && tx.description != "Balance Correction" && tx.category != "Adjustment") ||
+                                (tx.type == "EXPENSE" && !tx.isBalanceCorrection) ||
                                 (tx.type == "INCOME" && (tx.category == "Refund" || tx.category == "Refunds"))
                             )
                         }
@@ -430,7 +431,7 @@ fun TransactionListSection(
     Column(modifier = modifier.fillMaxWidth()) {
         grouped.forEach { (dateMs, txs) ->
             if (showDateHeaders) {
-                val dayTotal = txs.sumOf { 
+                val dayTotal = txs.filter { !it.isBalanceCorrection }.sumOf { 
                     when (it.type) {
                         "INCOME" -> it.amount
                         "EXPENSE" -> -it.amount

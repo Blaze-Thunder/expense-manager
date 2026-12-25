@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.saik.expensemanager.data.model.Account
 import com.saik.expensemanager.data.model.Category
 import com.saik.expensemanager.data.model.Transaction
+import com.saik.expensemanager.data.model.isBalanceCorrection
 import com.saik.expensemanager.ui.components.*
 import com.saik.expensemanager.ui.viewmodel.MainViewModel
 import com.saik.expensemanager.util.CurrencyUtils
@@ -140,7 +141,7 @@ fun StatsScreen(
 
     val typedTransactions = remember(relevantTransactions, statsType, debouncedStatsQuery) {
         val query = debouncedStatsQuery
-        val matchingTxs = relevantTransactions.filter { tx -> tx.type == statsType }
+        val matchingTxs = relevantTransactions.filter { tx -> tx.type == statsType && !tx.isBalanceCorrection }
 
         if (query.isBlank()) {
             matchingTxs

@@ -30,3 +30,7 @@ data class Transaction(
     val linkedGiftCardId: Long? = null,
     val isCreditCardPayment: Boolean = false
 )
+
+val Transaction.isBalanceCorrection: Boolean
+    get() = (description == "Balance Correction") || (category == "Adjustment")
+

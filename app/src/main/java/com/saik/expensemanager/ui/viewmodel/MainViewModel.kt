@@ -1086,8 +1086,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val filteredTxs = accountTxs.filter { it.dateTime in startMs..endMs }
             
-            val income = filteredTxs.filter { (it.linkedAccountId == accountId && it.type == "INCOME") || (it.toAccountId == accountId && it.type == "TRANSFER") }.sumOf { it.amount }
-            val expense = filteredTxs.filter { it.linkedAccountId == accountId && (it.type == "EXPENSE" || (it.type == "TRANSFER" && it.toAccountId != null)) }.sumOf { it.amount }
+            val income = filteredTxs.filter { ((it.linkedAccountId == accountId && it.type == "INCOME") || (it.toAccountId == accountId && it.type == "TRANSFER")) && !it.isBalanceCorrection }.sumOf { it.amount }
+            val expense = filteredTxs.filter { (it.linkedAccountId == accountId && (it.type == "EXPENSE" || (it.type == "TRANSFER" && it.toAccountId != null))) && !it.isBalanceCorrection }.sumOf { it.amount }
             
             AccountSummary(income, expense, income - expense, filteredTxs.sortedByDescending { it.dateTime })
         }
@@ -1129,8 +1129,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                         val filteredTxs = accountTxs.filter { it.dateTime in start.timeInMillis..end.timeInMillis }
                         if (filteredTxs.isNotEmpty()) {
-                            val inc = filteredTxs.filter { (it.linkedAccountId == accountId && it.type == "INCOME") || (it.toAccountId == accountId && it.type == "TRANSFER") }.sumOf { it.amount }
-                            val exp = filteredTxs.filter { it.linkedAccountId == accountId && (it.type == "EXPENSE" || (it.type == "TRANSFER" && it.toAccountId != null)) }.sumOf { it.amount }
+                            val inc = filteredTxs.filter { ((it.linkedAccountId == accountId && it.type == "INCOME") || (it.toAccountId == accountId && it.type == "TRANSFER")) && !it.isBalanceCorrection }.sumOf { it.amount }
+                            val exp = filteredTxs.filter { (it.linkedAccountId == accountId && (it.type == "EXPENSE" || (it.type == "TRANSFER" && it.toAccountId != null))) && !it.isBalanceCorrection }.sumOf { it.amount }
                             val label = SimpleDateFormat("MMM", Locale.US).format(start.time)
                             val range = "${SimpleDateFormat("MM.dd", Locale.US).format(start.time)} - ${SimpleDateFormat("MM.dd", Locale.US).format(end.time)}"
                             result.add(GroupedSummary(label, inc, exp, inc - exp, range))
@@ -1735,8 +1735,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Current month totals for active book (Now always current month for Home)
     val currentMonthSummary: StateFlow<PeriodSummary> = homeFilteredTransactions.map { txs ->
-        val income = txs.filter { it.type == "INCOME" }.sumOf { it.amount }
-        val expense = txs.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+        val income = txs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+        val expense = txs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
         PeriodSummary(income, expense, income - expense)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PeriodSummary(0.0, 0.0, 0.0))
 
@@ -1764,8 +1764,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     txCal.get(Calendar.MONTH) == month &&
                     txCal.get(Calendar.YEAR) == year
         }
-        val income = accTxs.filter { (it.type == "INCOME" && it.linkedAccountId == accountId) || (it.type == "TRANSFER" && it.toAccountId == accountId) }.sumOf { it.amount }
-        val expense = accTxs.filter { (it.type == "EXPENSE" && it.linkedAccountId == accountId) || (it.type == "TRANSFER" && it.linkedAccountId == accountId) }.sumOf { it.amount }
+        val income = accTxs.filter { ((it.type == "INCOME" && it.linkedAccountId == accountId) || (it.type == "TRANSFER" && it.toAccountId == accountId)) && !it.isBalanceCorrection }.sumOf { it.amount }
+        val expense = accTxs.filter { ((it.type == "EXPENSE" && it.linkedAccountId == accountId) || (it.type == "TRANSFER" && it.linkedAccountId == accountId)) && !it.isBalanceCorrection }.sumOf { it.amount }
         AccountSummary(income, expense, income - expense, accTxs)
     }
 
@@ -1809,29 +1809,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 1. Debt from all previous cycles (Statement Balance)
         val statementDebt = getNetDebt(cardTxs.filter { it.dateTime <= prevCycleEndMs })
         
-        // 2. Repayments made in the current cycle
-        val currentCycleRepayments = cardTxs.filter { it.dateTime >= currentCycleStart.timeInMillis && it.toAccountId == account.id && it.type == "TRANSFER" }.sumOf { it.amount }
+        // 2. Reductions made in the current cycle
+        val currentCycleReductions = cardTxs.filter { it.dateTime >= currentCycleStart.timeInMillis }.sumOf { tx ->
+            if (tx.toAccountId == account.id && tx.type == "TRANSFER") tx.amount
+            else if (tx.linkedAccountId == account.id && tx.type == "INCOME") tx.amount
+            else 0.0
+        }
         
         // 3. New spending in the current cycle (Expenses & Transfers from card minus Incomes)
         val cycleSpends = cardTxs.filter { 
             it.dateTime >= currentCycleStart.timeInMillis && 
             it.linkedAccountId == account.id && 
             (it.type == "EXPENSE" || it.type == "TRANSFER") &&
-            it.description != "Balance Correction" &&
-            it.category != "Adjustment"
+            !it.isBalanceCorrection
         }.sumOf { it.amount }
 
         val cycleIncomes = cardTxs.filter {
             it.dateTime >= currentCycleStart.timeInMillis &&
             it.linkedAccountId == account.id &&
-            it.type == "INCOME"
+            it.type == "INCOME" &&
+            !it.isBalanceCorrection
         }.sumOf { it.amount }
 
         val currentCycleSpend = cycleSpends - cycleIncomes
 
-        // Disjoint results:
-        val payableVal = Math.max(0.0, statementDebt - currentCycleRepayments)
-        val outstandingVal = currentCycleSpend + (statementDebt - currentCycleRepayments)
+        val totalSignedDebt = getNetDebt(cardTxs)
+        val payableVal = maxOf(0.0, minOf(totalSignedDebt, statementDebt - currentCycleReductions))
+        val outstandingVal = totalSignedDebt
 
         // Transactions for display
         val outstandingTxs = cardTxs.filter { it.dateTime >= currentCycleStart.timeInMillis }
@@ -1889,8 +1893,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cycleSpends = summaryTxs.filter { 
             it.linkedAccountId == account.id && 
             (it.type == "EXPENSE" || it.type == "TRANSFER") &&
-            it.description != "Balance Correction" &&
-            it.category != "Adjustment"
+            !it.isBalanceCorrection
         }.sumOf { it.amount }
 
        /* val cycleIncomes = summaryTxs.filter {
@@ -1910,7 +1913,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.linkedAccountId == account.id && it.type == "INCOME" && (it.category == "Refund" || it.category == "Refunds")
         }.sumOf { it.amount }
         
-        val totalReductionThisCycle = cyclePayments + cycleCashback + cycleRefunds
+        val totalReductionThisCycle = summaryTxs.sumOf { tx ->
+            if (tx.toAccountId == account.id && tx.type == "TRANSFER") tx.amount
+            else if (tx.linkedAccountId == account.id && tx.type == "INCOME") tx.amount
+            else 0.0
+        }
 
         // 4. OUTSTANDING NOW (Cumulative up to range end)
         val initialDebt = -account.initialBalance
@@ -1919,7 +1926,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val outstandingNow = totalSignedBalance
 
         // 5. PAYABLE BALANCE
-        val payableVal = maxOf(0.0, carryForwardSignedBalance - totalReductionThisCycle)
+        val payableVal = maxOf(0.0, minOf(outstandingNow, carryForwardSignedBalance - totalReductionThisCycle))
 
         // 6. FEE WAIVER PROGRESS (Yearly)
         var yearlyEligibleSpend = 0.0
@@ -1948,7 +1955,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         CreditCardDetailedInsights(
             currentCycleSpend = cycleSpends,
             paidThisCycle = cyclePayments,
-            creditsAppliedThisCycle = cycleCashback + cycleRefunds,
+            creditsAppliedThisCycle = maxOf(0.0, totalReductionThisCycle - cyclePayments),
             totalReductionThisCycle = totalReductionThisCycle,
             outstandingBalance = outstandingNow,
             payableBalance = payableVal,
@@ -2188,13 +2195,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             
             val currentCycleReductions = allCardTxs.filter { it.dateTime >= cycleStartMs }.sumOf { tx ->
-                if (tx.toAccountId == account.id && tx.type == "TRANSFER" && tx.isCreditCardPayment) tx.amount
-                else if (tx.linkedAccountId == account.id && tx.type == "INCOME" && (tx.category == "Cashback" || tx.category == "Refund" || tx.category == "Refunds")) tx.amount
+                if (tx.toAccountId == account.id && tx.type == "TRANSFER") tx.amount
+                else if (tx.linkedAccountId == account.id && tx.type == "INCOME") tx.amount
                 else 0.0
             }
 
             totalOutstanding += cardTotalSignedBalance
-            totalPayable += maxOf(0.0, carryForwardSignedBalance - currentCycleReductions)
+            totalPayable += maxOf(0.0, minOf(cardTotalSignedBalance, carryForwardSignedBalance - currentCycleReductions))
         }
         Pair(totalOutstanding, totalPayable)
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Pair(0.0, 0.0))
@@ -2210,8 +2217,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val txCal = Calendar.getInstance().apply { timeInMillis = tx.dateTime }
             txCal.get(Calendar.MONTH) == month && txCal.get(Calendar.YEAR) == year
         }
-        val income = currentTxs.filter { it.type == "INCOME" }.sumOf { it.amount }
-        val expense = currentTxs.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+        val income = currentTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+        val expense = currentTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
         PeriodSummary(income, expense, income - expense)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PeriodSummary(0.0, 0.0, 0.0))
 
@@ -2541,8 +2548,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun isFeeWaiverQualifying(tx: Transaction, accountId: Long): Boolean {
         return tx.linkedAccountId == accountId && 
                (tx.type == "EXPENSE" || tx.type == "TRANSFER") && 
-               tx.description != "Balance Correction" &&
-               tx.category != "Adjustment"
+               !tx.isBalanceCorrection
     }
 
     /**

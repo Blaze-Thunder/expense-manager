@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.saik.expensemanager.data.model.Account
 import com.saik.expensemanager.data.model.Category
 import com.saik.expensemanager.data.model.Transaction
+import com.saik.expensemanager.data.model.isBalanceCorrection
 import com.saik.expensemanager.ui.components.*
 import com.saik.expensemanager.ui.viewmodel.MainViewModel
 import com.saik.expensemanager.ui.viewmodel.ViewMode
@@ -440,8 +441,8 @@ fun DayDetailBottomSheet(
     val fullDate = SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date(dateMs))
     val dayNum = SimpleDateFormat("d", Locale.US).format(Date(dateMs))
 
-    val income = transactions.filter { it.type == "INCOME" }.sumOf { it.amount }
-    val expense = transactions.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+    val income = transactions.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+    val expense = transactions.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -665,7 +666,7 @@ fun DailyListView(
     ) {
         grouped.forEach { (dateMs, txs) ->
             item {
-                val dayTotal = txs.sumOf { 
+                val dayTotal = txs.filter { !it.isBalanceCorrection }.sumOf { 
                     when (it.type) {
                         "INCOME" -> it.amount
                         "EXPENSE" -> -it.amount
@@ -847,8 +848,8 @@ fun CalendarView(
                 
                 val key = "$y-$m-$d"
                 val dayTxs = txByDayKey[key] ?: emptyList()
-                val income = dayTxs.filter { it.type == "INCOME" }.sumOf { it.amount }
-                val expense = dayTxs.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+                val income = dayTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+                val expense = dayTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
                 
                 val isCurrentMonth = m == currentMonth && y == currentYear
                 val isSelected = isCurrentMonth && selectedCal.get(Calendar.DAY_OF_MONTH) == d
@@ -889,8 +890,8 @@ fun MonthlyRedesignView(transactions: List<Transaction>, currencySim: String, se
         }
     }
 
-    val totalInc = remember(yearTxs) { yearTxs.filter { it.type == "INCOME" }.sumOf { it.amount } }
-    val totalExp = remember(yearTxs) { yearTxs.filter { it.type == "EXPENSE" }.sumOf { it.amount } }
+    val totalInc = remember(yearTxs) { yearTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount } }
+    val totalExp = remember(yearTxs) { yearTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount } }
 
     val monthsToShow = remember(currentYear, today, yearTxs) {
         val lastMonth = if (isCurrentYear) today.get(Calendar.MONTH) else 11
@@ -928,8 +929,8 @@ fun MonthlyRedesignView(transactions: List<Transaction>, currencySim: String, se
 @Composable
 fun ExpandableMonthCard(monthMs: Long, transactions: List<Transaction>, currencySim: String) {
     var expanded by remember { mutableStateOf(false) }
-    val income = transactions.filter { it.type == "INCOME" }.sumOf { it.amount }
-    val expense = transactions.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+    val income = transactions.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+    val expense = transactions.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
     
     val monthCal = Calendar.getInstance().apply { timeInMillis = monthMs }
     val monthNum = monthCal.get(Calendar.MONTH) + 1
@@ -1025,8 +1026,8 @@ fun ExpandableMonthCard(monthMs: Long, transactions: List<Transaction>, currency
             weekRanges.forEach { (startMs, endMs) ->
                 val weekTxs = transactions.filter { it.dateTime in startMs..endMs }
                 if (weekTxs.isNotEmpty()) {
-                    val wIncome = weekTxs.filter { it.type == "INCOME" }.sumOf { it.amount }
-                    val wExpense = weekTxs.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+                    val wIncome = weekTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+                    val wExpense = weekTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
                     val sdf = SimpleDateFormat("dd.MM", Locale.US)
                     
                     Row(
@@ -1065,8 +1066,8 @@ fun YearlyRedesignView(transactions: List<Transaction>, currencySim: String, sel
         }
     }
 
-    val totalInc = remember(yearTxs) { yearTxs.filter { it.type == "INCOME" }.sumOf { it.amount } }
-    val totalExp = remember(yearTxs) { yearTxs.filter { it.type == "EXPENSE" }.sumOf { it.amount } }
+    val totalInc = remember(yearTxs) { yearTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount } }
+    val totalExp = remember(yearTxs) { yearTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount } }
 
     Column(modifier = Modifier.fillMaxSize().padding(Dimens.SpacingLarge), verticalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)) {
         PrimaryCard {
@@ -1086,8 +1087,8 @@ fun YearlyRedesignView(transactions: List<Transaction>, currencySim: String, sel
 @Composable
 fun ExpandableYearMonthCard(month: Int, transactions: List<Transaction>, currencySim: String) {
     var expanded by remember { mutableStateOf(false) }
-    val inc = transactions.filter { it.type == "INCOME" }.sumOf { it.amount }
-    val exp = transactions.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+    val inc = transactions.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+    val exp = transactions.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
     val monthName = SimpleDateFormat("MMMM", Locale.US).format(Calendar.getInstance().apply { set(Calendar.MONTH, month) }.time)
 
     SecondaryCard(modifier = Modifier.animateContentSize()) {

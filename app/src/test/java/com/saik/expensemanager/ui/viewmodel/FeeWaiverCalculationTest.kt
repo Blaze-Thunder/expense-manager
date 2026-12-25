@@ -2,6 +2,7 @@ package com.saik.expensemanager.ui.viewmodel
 
 import com.saik.expensemanager.data.model.Account
 import com.saik.expensemanager.data.model.Transaction
+import com.saik.expensemanager.data.model.isBalanceCorrection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -117,12 +118,80 @@ class FeeWaiverCalculationTest {
         assertEquals(208500.0, finalSpend, 0.0)
     }
 
+    @Test
+    fun testBalanceCorrectionExclusionFromIncomeAndExpense() {
+        val normalIncome = createTx(1000.0, "INCOME", "Salary")
+        val normalExpense = createTx(200.0, "EXPENSE", "Food")
+        val balanceCorrectionIncome = createTx(500.0, "INCOME", "Adjustment", "Balance Correction")
+        val balanceCorrectionExpense = createTx(300.0, "EXPENSE", "Adjustment", "Balance Correction")
+
+        val txList = listOf(normalIncome, normalExpense, balanceCorrectionIncome, balanceCorrectionExpense)
+
+        // Verify balance correction identification
+        assertFalse(normalIncome.isBalanceCorrection)
+        assertFalse(normalExpense.isBalanceCorrection)
+        assertTrue(balanceCorrectionIncome.isBalanceCorrection)
+        assertTrue(balanceCorrectionExpense.isBalanceCorrection)
+
+        // Calculate income and expense excluding balance corrections
+        val filteredIncomes = txList.filter { it.type == "INCOME" && !it.isBalanceCorrection }
+        val filteredExpenses = txList.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }
+
+        assertEquals(1, filteredIncomes.size)
+        assertEquals(1000.0, filteredIncomes.sumOf { it.amount }, 0.0)
+
+        assertEquals(1, filteredExpenses.size)
+        assertEquals(200.0, filteredExpenses.sumOf { it.amount }, 0.0)
+    }
+
+    @Test
+    fun testCreditCardPayableBalanceWithAdjustment() {
+        val prevCycleEndMs = System.currentTimeMillis() - 86400000L * 10
+        val currentCycleStartMs = System.currentTimeMillis() - 86400000L * 5
+
+        // Previous cycle expense: 110.52 debt
+        val oldExpense = createTx(110.52, "EXPENSE", "Shopping", date = prevCycleEndMs)
+        // Current cycle balance correction adjustment to 0
+        val adjustmentTx = createTx(110.52, "INCOME", "Adjustment", "Balance Correction", date = currentCycleStartMs)
+
+        val txs = listOf(oldExpense, adjustmentTx)
+
+        fun calculateSignedBalance(list: List<Transaction>): Double {
+            return list.sumOf { tx ->
+                if (tx.linkedAccountId == accountId) {
+                    when (tx.type) {
+                        "EXPENSE", "TRANSFER" -> tx.amount
+                        "INCOME" -> -tx.amount
+                        else -> 0.0
+                    }
+                } else if (tx.toAccountId == accountId && tx.type == "TRANSFER") {
+                    -tx.amount
+                } else 0.0
+            }
+        }
+
+        val carryForwardSignedBalance = calculateSignedBalance(txs.filter { it.dateTime < currentCycleStartMs })
+        val totalSignedBalance = calculateSignedBalance(txs)
+
+        val totalReductionThisCycle = txs.filter { it.dateTime >= currentCycleStartMs }.sumOf { tx ->
+            if (tx.toAccountId == accountId && tx.type == "TRANSFER") tx.amount
+            else if (tx.linkedAccountId == accountId && tx.type == "INCOME") tx.amount
+            else 0.0
+        }
+
+        val payableVal = maxOf(0.0, minOf(totalSignedBalance, carryForwardSignedBalance - totalReductionThisCycle))
+
+        assertEquals(110.52, carryForwardSignedBalance, 0.0)
+        assertEquals(0.0, totalSignedBalance, 0.0)
+        assertEquals(110.52, totalReductionThisCycle, 0.0)
+        assertEquals(0.0, payableVal, 0.0)
+    }
+
     // Replication of the logic added to MainViewModel
     private fun isQualifying(tx: Transaction): Boolean {
         return tx.linkedAccountId == accountId && 
                (tx.type == "EXPENSE" || tx.type == "TRANSFER") && 
-               tx.description != "Balance Correction" &&
-               tx.category != "Adjustment"
+               !tx.isBalanceCorrection
     }
 
     private fun isRefund(tx: Transaction): Boolean {
@@ -131,3 +200,4 @@ class FeeWaiverCalculationTest {
                (tx.category == "Refund" || tx.category == "Refunds")
     }
 }
+

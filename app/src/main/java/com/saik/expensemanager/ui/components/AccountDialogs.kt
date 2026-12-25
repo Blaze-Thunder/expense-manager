@@ -24,6 +24,8 @@ fun AdjustBalanceDialog(
     var targetBalanceStr by remember { mutableStateOf("") }
     val target = targetBalanceStr.toDoubleOrNull()
 
+    val displayCurrent = if (account.isCreditCard) -currentCalculatedBalance else currentCalculatedBalance
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Adjust Balance") },
@@ -32,9 +34,12 @@ fun AdjustBalanceDialog(
                 Text(account.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Current Balance:", style = MaterialTheme.typography.bodySmall)
                     Text(
-                        text = CurrencyUtils.formatAmount(currentCalculatedBalance, currencySim), 
+                        if (account.isCreditCard) "Current Outstanding:" else "Current Balance:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        text = CurrencyUtils.formatAmount(displayCurrent, currencySim), 
                         style = MaterialTheme.typography.bodySmall, 
                         fontWeight = FontWeight.Bold
                     )
@@ -43,7 +48,7 @@ fun AdjustBalanceDialog(
                 OutlinedTextField(
                     value = targetBalanceStr,
                     onValueChange = { targetBalanceStr = it },
-                    label = { Text("New Actual Balance") },
+                    label = { Text(if (account.isCreditCard) "New Actual Outstanding" else "New Actual Balance") },
                     prefix = { Text(currencySim) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
@@ -52,13 +57,13 @@ fun AdjustBalanceDialog(
                 )
 
                 if (target != null) {
-                    val diff = target - currentCalculatedBalance
+                    val diff = if (account.isCreditCard) (target - displayCurrent) else (target - displayCurrent)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Adjustment:", style = MaterialTheme.typography.bodySmall)
                         Text(
                             text = CurrencyUtils.formatAmountWithSign(diff, currencySim),
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (diff >= 0) Color(0xFF2E7D32) else Color(0xFFC62828),
+                            color = if ((account.isCreditCard && diff <= 0) || (!account.isCreditCard && diff >= 0)) Color(0xFF2E7D32) else Color(0xFFC62828),
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -68,7 +73,7 @@ fun AdjustBalanceDialog(
         confirmButton = {
             Button(
                 onClick = { 
-                    target?.let { onConfirm(it) }
+                    target?.let { onConfirm(if (account.isCreditCard) -it else it) }
                     onDismiss()
                 },
                 enabled = target != null
@@ -83,3 +88,4 @@ fun AdjustBalanceDialog(
         }
     )
 }
+
