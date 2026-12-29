@@ -70,14 +70,20 @@ fun BudgetBooksScreen(
                 Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
             }
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.navigationBarsPadding().padding(bottom = Dimens.FloatingFabClearance)
+            )
+        },
         floatingActionButton = {
             ExtendedFloatingActionButton(
                 onClick = { showAddSheet = true },
                 icon = { Icon(Icons.Default.Add, null) },
                 text = { Text("New Book") },
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.primary
+                contentColor = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.navigationBarsPadding().padding(bottom = Dimens.FloatingFabClearance)
             )
         }
     ) { innerPadding ->
@@ -85,7 +91,7 @@ fun BudgetBooksScreen(
             modifier = Modifier
                 .padding(innerPadding)
                 .fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 100.dp)
+            contentPadding = PaddingValues(bottom = 170.dp)
         ) {
             item {
                 Column(modifier = Modifier.padding(Dimens.SpacingLarge)) {

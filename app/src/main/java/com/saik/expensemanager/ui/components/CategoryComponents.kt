@@ -64,6 +64,22 @@ fun AddEditCategoryBottomSheet(
 
     val possibleParents = categories.filter { it.type == type && it.parentId == null && it.id != category?.id }
 
+    var isSubmitting by remember { mutableStateOf(false) }
+    val cleanName = name.trim()
+    val isDuplicate = remember(cleanName, type, parentId, categories, category) {
+        cleanName.isNotEmpty() && categories.any { c ->
+            c.type == type &&
+            c.parentId == parentId &&
+            c.name.equals(cleanName, ignoreCase = true) &&
+            c.id != category?.id
+        }
+    }
+    val isValid = cleanName.isNotBlank() &&
+            cleanName != "Adjustment" &&
+            cleanName != "Transfer" &&
+            !isDuplicate &&
+            !isSubmitting
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -91,6 +107,14 @@ fun AddEditCategoryBottomSheet(
                 label = { Text("Category Name") },
                 placeholder = { Text("e.g. Groceries") },
                 singleLine = true,
+                isError = isDuplicate || (cleanName.isNotEmpty() && (cleanName == "Adjustment" || cleanName == "Transfer")),
+                supportingText = {
+                    if (isDuplicate) {
+                        Text("Category name already exists", color = MaterialTheme.colorScheme.error)
+                    } else if (cleanName == "Adjustment" || cleanName == "Transfer") {
+                        Text("Reserved category name", color = MaterialTheme.colorScheme.error)
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
             )
@@ -265,11 +289,12 @@ fun AddEditCategoryBottomSheet(
                 }
                 Button(
                     onClick = { 
-                        if (name.isNotBlank() && name != "Adjustment" && name != "Transfer") {
-                            onConfirm(name, type, selectedColor, parentId, iconName)
+                        if (isValid) {
+                            isSubmitting = true
+                            onConfirm(cleanName, type, selectedColor, parentId, iconName)
                         }
                     },
-                    enabled = name.isNotBlank() && name != "Adjustment" && name != "Transfer",
+                    enabled = isValid,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp)
                 ) {

@@ -77,7 +77,8 @@ fun RecurringTransactionsScreen(
             FloatingActionButton(
                 onClick = { showAddDialog = true },
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.primary
+                contentColor = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.navigationBarsPadding().padding(bottom = Dimens.FloatingFabClearance)
             ) {
                 Icon(Icons.Default.Add, contentDescription = "Add Recurring")
             }
@@ -90,7 +91,7 @@ fun RecurringTransactionsScreen(
         } else {
             LazyColumn(
                 modifier = Modifier.padding(innerPadding).fillMaxSize(),
-                contentPadding = PaddingValues(start = Dimens.SpacingLarge, top = Dimens.SpacingLarge, end = Dimens.SpacingLarge, bottom = 80.dp),
+                contentPadding = PaddingValues(start = Dimens.SpacingLarge, top = Dimens.SpacingLarge, end = Dimens.SpacingLarge, bottom = 170.dp),
                 verticalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium)
             ) {
                 items(recurringTransactions) { rep ->

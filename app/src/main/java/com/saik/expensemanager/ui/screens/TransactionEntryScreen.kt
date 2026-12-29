@@ -1,11 +1,19 @@
 package com.saik.expensemanager.ui.screens
 
 import android.app.TimePickerDialog
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -25,15 +33,17 @@ import androidx.compose.material.icons.outlined.Notes
 import androidx.compose.material3.*
 import androidx.compose.material3.DatePickerDialog as ComposeDatePickerDialog
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -45,8 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.foundation.lazy.itemsIndexed
-import com.saik.expensemanager.data.model.GiftCard
+import com.saik.expensemanager.data.model.Account
+import com.saik.expensemanager.data.model.Category
 import com.saik.expensemanager.data.model.GiftCardBrand
 import com.saik.expensemanager.data.model.GiftCardData
 import com.saik.expensemanager.data.model.Transaction
@@ -55,10 +65,32 @@ import com.saik.expensemanager.ui.components.*
 import com.saik.expensemanager.ui.viewmodel.MainViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.math.abs
 import kotlin.time.Duration.Companion.milliseconds
-import androidx.compose.foundation.ExperimentalFoundationApi
+import com.saik.expensemanager.data.model.RepetitiveTransaction
+
+enum class EntryActiveField {
+    NONE,
+    TITLE,
+    AMOUNT,
+    ACCOUNT,
+    CATEGORY,
+    TO_ACCOUNT,
+    DATE,
+    BUDGET_BOOK,
+    NOTE,
+    RECURRING_FREQUENCY,
+    RECURRING_INTERVAL,
+    RECURRING_DAY_OF_MONTH,
+    RECURRING_UNTIL,
+    RECURRING_OCCURRENCES
+}
 
 class GiftCardItemState(
     val id: String = UUID.randomUUID().toString(),
@@ -86,7 +118,336 @@ class GiftCardItemState(
     val codeFocusRequester = FocusRequester()
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+sealed interface AmountEvalResult {
+    data class Valid(val value: BigDecimal) : AmountEvalResult
+    data object DivideByZero : AmountEvalResult
+}
+
+private val indianNumberLocale = Locale.forLanguageTag("en-IN")
+
+private val indianIntegerFormatter = DecimalFormat(
+    "#,##,##0",
+    DecimalFormatSymbols(indianNumberLocale).apply {
+        groupingSeparator = ','
+        decimalSeparator = '.'
+    }
+)
+
+private val indianDecimalFormatter = DecimalFormat(
+    "#,##,##0.00",
+    DecimalFormatSymbols(indianNumberLocale).apply {
+        groupingSeparator = ','
+        decimalSeparator = '.'
+    }
+)
+
+fun formatIndianCurrency(value: BigDecimal): String {
+    val rounded = value.setScale(2, RoundingMode.HALF_UP)
+    val negative = rounded < BigDecimal.ZERO
+    val absVal = rounded.abs()
+    val stripped = absVal.stripTrailingZeros()
+    val formatted = if (stripped.scale() <= 0) {
+        indianIntegerFormatter.format(absVal)
+    } else {
+        indianDecimalFormatter.format(absVal)
+    }
+    val sign = if (negative) "-" else ""
+    return "$sign₹$formatted"
+}
+
+fun BigDecimal.toPlainExpressionString(): String {
+    val rounded = setScale(2, RoundingMode.HALF_UP)
+    val stripped = rounded.stripTrailingZeros()
+    return if (stripped.scale() <= 0) {
+        stripped.toBigInteger().toString()
+    } else {
+        rounded.toPlainString()
+    }
+}
+
+fun Double.toAmountExpressionString(): String =
+    BigDecimal.valueOf(this).toPlainExpressionString()
+
+private fun normalizeNumberString(raw: String): BigDecimal? {
+    if (raw.isEmpty()) return null
+    var s = raw
+    if (s.endsWith(".")) s += "0"
+    if (s.startsWith(".")) s = "0$s"
+    return try {
+        BigDecimal(s)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+fun evaluateAmountExpression(expr: String): AmountEvalResult {
+    var clean = expr.filterNot { it.isWhitespace() }
+    while (clean.isNotEmpty() && clean.last() in "+−×÷-*/") {
+        clean = clean.dropLast(1)
+    }
+    if (clean.isEmpty()) {
+        return AmountEvalResult.Valid(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP))
+    }
+
+    val additiveParts = clean.split(Regex("(?=[+\\-−])")).filter { it.isNotEmpty() }
+    var total = BigDecimal.ZERO
+
+    for (part in additiveParts) {
+        var sign = 1
+        var body = part
+        if (body.startsWith("+")) {
+            body = body.drop(1)
+        } else if (body.startsWith("−") || body.startsWith("-")) {
+            sign = -1
+            body = body.drop(1)
+        }
+        if (body.isEmpty()) continue
+
+        val multTokens = Regex("(?=[×÷*/])|(?<=[×÷*/])").split(body).filter { it.isNotEmpty() }
+        if (multTokens.isEmpty()) continue
+
+        var term = normalizeNumberString(multTokens[0]) ?: continue
+        var idx = 1
+        while (idx < multTokens.size - 1) {
+            val op = multTokens[idx]
+            val nextVal = normalizeNumberString(multTokens[idx + 1]) ?: break
+            when (op) {
+                "×", "*" -> term = term.multiply(nextVal)
+                "÷", "/" -> {
+                    if (nextVal.compareTo(BigDecimal.ZERO) == 0) {
+                        return AmountEvalResult.DivideByZero
+                    }
+                    term = term.divide(nextVal, 12, RoundingMode.HALF_UP)
+                }
+            }
+            idx += 2
+        }
+
+        total = if (sign > 0) total.add(term) else total.subtract(term)
+    }
+
+    return AmountEvalResult.Valid(total.setScale(2, RoundingMode.HALF_UP))
+}
+
+fun hasBinaryOperator(expr: String): Boolean {
+    for (i in expr.indices) {
+        val ch = expr[i]
+        if (ch == '+' || ch == '×' || ch == '÷' || ch == '*' || ch == '/') return true
+        if ((ch == '−' || ch == '-') && i > 0) return true
+    }
+    return false
+}
+
+fun formatExpressionForDisplay(expr: String): String {
+    val sb = StringBuilder()
+    for (i in expr.indices) {
+        val ch = expr[i]
+        val isOp = ch == '+' || ch == '×' || ch == '÷' || ch == '*' || ch == '/' ||
+                ((ch == '−' || ch == '-') && i > 0)
+        if (isOp) {
+            val displayOp = when (ch) {
+                '*' -> '×'
+                '/' -> '÷'
+                '-' -> '−'
+                else -> ch
+            }
+            if (sb.isNotEmpty() && sb.last() != ' ') sb.append(' ')
+            sb.append(displayOp)
+            if (i < expr.lastIndex) sb.append(' ')
+        } else {
+            sb.append(ch)
+        }
+    }
+    return sb.toString()
+}
+
+@Composable
+private fun CalcKey(
+    label: String,
+    modifier: Modifier = Modifier,
+    isOperator: Boolean = false,
+    isEquals: Boolean = false,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+
+    val baseBg = when {
+        isEquals -> Color(0xFFF3A66B)
+        isOperator -> Color(0xFF7A5432)
+        else -> Color(0xFF47382D)
+    }
+    val bgColor = if (isPressed) {
+        if (isEquals) Color(0xFFFFC48C)
+        else if (isOperator) Color(0xFF936640)
+        else Color(0xFF5C4A3C)
+    } else baseBg
+
+    val textColor = if (isEquals) Color.Black else Color(0xFFF4ECE4)
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(bgColor)
+            .border(
+                width = 1.dp,
+                color = if (isEquals) Color(0xFFF3A66B) else Color(0xFF6A5442),
+                shape = RoundedCornerShape(14.dp)
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = if (label == "=") 24.sp else 20.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = textColor
+        )
+    }
+}
+
+@Composable
+private fun AmountCalculatorKeypad(
+    onDigit: (String) -> Unit,
+    onDecimal: () -> Unit,
+    onOperator: (String) -> Unit,
+    onBackspace: () -> Unit,
+    onClear: () -> Unit,
+    onEquals: () -> Unit
+) {
+    val keyHeight = 50.dp
+    val spacing = 6.dp
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(spacing)
+    ) {
+        Column(
+            modifier = Modifier.weight(4f),
+            verticalArrangement = Arrangement.spacedBy(spacing)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(spacing)
+            ) {
+                CalcKey("1", Modifier.weight(1f).height(keyHeight)) { onDigit("1") }
+                CalcKey("2", Modifier.weight(1f).height(keyHeight)) { onDigit("2") }
+                CalcKey("3", Modifier.weight(1f).height(keyHeight)) { onDigit("3") }
+                CalcKey("÷", Modifier.weight(1f).height(keyHeight), isOperator = true) { onOperator("÷") }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(spacing)
+            ) {
+                CalcKey("4", Modifier.weight(1f).height(keyHeight)) { onDigit("4") }
+                CalcKey("5", Modifier.weight(1f).height(keyHeight)) { onDigit("5") }
+                CalcKey("6", Modifier.weight(1f).height(keyHeight)) { onDigit("6") }
+                CalcKey("×", Modifier.weight(1f).height(keyHeight), isOperator = true) { onOperator("×") }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(spacing)
+            ) {
+                CalcKey("7", Modifier.weight(1f).height(keyHeight)) { onDigit("7") }
+                CalcKey("8", Modifier.weight(1f).height(keyHeight)) { onDigit("8") }
+                CalcKey("9", Modifier.weight(1f).height(keyHeight)) { onDigit("9") }
+                CalcKey("−", Modifier.weight(1f).height(keyHeight), isOperator = true) { onOperator("−") }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(spacing)
+            ) {
+                CalcKey(".", Modifier.weight(1f).height(keyHeight)) { onDecimal() }
+                CalcKey("0", Modifier.weight(1f).height(keyHeight)) { onDigit("0") }
+                CalcKey("00", Modifier.weight(1f).height(keyHeight)) { onDigit("00") }
+                CalcKey("+", Modifier.weight(1f).height(keyHeight), isOperator = true) { onOperator("+") }
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(spacing)
+        ) {
+            CalcKey("⌫", Modifier.fillMaxWidth().height(keyHeight), isOperator = true) { onBackspace() }
+            CalcKey("C", Modifier.fillMaxWidth().height(keyHeight), isOperator = true) { onClear() }
+            CalcKey(
+                "=",
+                Modifier
+                    .fillMaxWidth()
+                    .height(keyHeight * 2 + spacing),
+                isEquals = true
+            ) { onEquals() }
+        }
+    }
+}
+
+@Composable
+private fun AmountExpressionPanel(
+    expressionDisplay: String,
+    resultText: String,
+    isError: Boolean
+) {
+    val scrollState = rememberScrollState()
+    LaunchedEffect(expressionDisplay) {
+        delay(16)
+        scrollState.animateScrollTo(scrollState.maxValue)
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.End
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(scrollState, enabled = false),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "$expressionDisplay|",
+                    style = TextStyle(
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    ),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = resultText,
+                style = TextStyle(
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                ),
+                maxLines = 1
+            )
+        }
+    }
+}
+
+private fun currentNumberToken(expr: String): String {
+    var i = expr.length - 1
+    while (i >= 0 && expr[i] !in "+−×÷-*/") i--
+    return expr.substring(i + 1)
+}
+
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun TransactionEntryScreen(
     viewModel: MainViewModel,
@@ -94,1116 +455,1387 @@ fun TransactionEntryScreen(
     onDismiss: () -> Unit
 ) {
     val accounts by viewModel.allAccounts.collectAsStateWithLifecycle()
+    val accountBalances by viewModel.accountBalances.collectAsStateWithLifecycle()
     val categories by viewModel.allCategories.collectAsStateWithLifecycle()
     val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
     val budgetBooks by viewModel.budgetBooks.collectAsStateWithLifecycle()
     val activeBudgetBooks by viewModel.activeBudgetBooks.collectAsStateWithLifecycle()
     val activeBook by viewModel.activeBudgetBook.collectAsStateWithLifecycle()
+    val allTransactions by viewModel.allTransactions.collectAsStateWithLifecycle()
     val allRepetitiveTransactions by viewModel.allRepetitiveTransactions.collectAsStateWithLifecycle()
     val allTemplates by viewModel.allTemplates.collectAsStateWithLifecycle()
 
     val currencySim = activeBook?.currencyCode ?: appSettings.currencyCode
 
-    var amountStr by remember { 
-        mutableStateOf(
-            initialTransaction?.amount?.let { 
-                if (it % 1.0 == 0.0) it.toInt().toString() 
-                else String.format(Locale.US, "%.2f", it)
-            } ?: ""
-        ) 
+    var amountExpression by rememberSaveable {
+        mutableStateOf(initialTransaction?.amount?.toAmountExpressionString() ?: "")
     }
+    var justEvaluated by rememberSaveable { mutableStateOf(false) }
     var type by remember { mutableStateOf(initialTransaction?.type ?: "EXPENSE") }
     var selectedCategoryName by remember { mutableStateOf(initialTransaction?.category ?: "") }
     var selectedSubCategoryName by remember { mutableStateOf(initialTransaction?.subCategory) }
     var selectedAccountId by remember { mutableLongStateOf(initialTransaction?.linkedAccountId ?: -1L) }
-    var selectedBudgetBookId by remember { 
+    var selectedBudgetBookId by remember {
         mutableLongStateOf(
-            initialTransaction?.linkedBudgetBookId ?: 
-            budgetBooks.find { it.isDefault }?.id ?: 
+            initialTransaction?.linkedBudgetBookId ?:
+            budgetBooks.find { it.isDefault }?.id ?:
             activeBook?.id ?: -1L
-        ) 
+        )
     }
     var toAccountId by remember { mutableLongStateOf(initialTransaction?.toAccountId ?: -1L) }
     var description by remember { mutableStateOf(initialTransaction?.description ?: "") }
+    var note by remember { mutableStateOf(initialTransaction?.note ?: "") }
     var timestamp by remember { mutableLongStateOf(initialTransaction?.dateTime ?: System.currentTimeMillis()) }
     var linkedGiftCardId by remember { mutableLongStateOf(initialTransaction?.linkedGiftCardId ?: -1L) }
-    var isCreditCardPayment by remember { 
-        mutableStateOf(
-            initialTransaction?.isCreditCardPayment ?: true 
-        ) 
-    }
+    var isCreditCardPayment by remember { mutableStateOf(initialTransaction?.isCreditCardPayment ?: true) }
 
     val toAccount = accounts.find { it.id == toAccountId }
     val showCcPaymentToggle = type == "TRANSFER" && toAccount?.isCreditCard == true
     val isTransferToGiftCard = type == "TRANSFER" && toAccount?.type == "GIFT_CARD"
     val giftCardItems = remember { mutableStateListOf<GiftCardItemState>() }
 
-    LaunchedEffect(toAccountId, type) {
-        if (isTransferToGiftCard) {
-            giftCardItems.clear()
-            var loaded = false
-            if (initialTransaction != null && initialTransaction.id != 0L) {
-                val existingCards = viewModel.getGiftCardsForTransaction(initialTransaction.id)
-                if (existingCards.isNotEmpty()) {
-                    existingCards.forEach { card ->
-                        val b = try { GiftCardBrand.valueOf(card.brand) } catch (_: Exception) { GiftCardBrand.OTHER }
-                        giftCardItems.add(
-                            GiftCardItemState(
-                                initialBrand = b,
-                                initialCustomBrand = card.customBrandName ?: "",
-                                initialCode = card.code,
-                                initialAmount = if (card.amount % 1.0 == 0.0) card.amount.toInt().toString() else String.format(Locale.US, "%.2f", card.amount),
-                                initialValidityDays = card.validityDays.toString(),
-                                initialNote = card.note ?: ""
-                            )
-                        )
-                    }
-                    loaded = true
-                }
-            }
-            if (!loaded) {
-                val targetAcc = accounts.find { it.id == toAccountId }
-                val guessedBrand = when {
-                    targetAcc?.name?.contains("Amazon", ignoreCase = true) == true -> GiftCardBrand.AMAZON_PAY
-                    targetAcc?.name?.contains("Flipkart", ignoreCase = true) == true -> GiftCardBrand.FLIPKART
-                    targetAcc?.name?.contains("Myntra", ignoreCase = true) == true -> GiftCardBrand.MYNTRA
-                    targetAcc?.name?.contains("Google", ignoreCase = true) == true || targetAcc?.name?.contains("Play", ignoreCase = true) == true -> GiftCardBrand.GOOGLE_PLAY
-                    targetAcc?.name?.contains("Paytm", ignoreCase = true) == true -> GiftCardBrand.PAYTM
-                    else -> GiftCardBrand.OTHER
-                }
-                val customBrand = if (guessedBrand == GiftCardBrand.OTHER) targetAcc?.name?.replace(" Gift Card", "", ignoreCase = true)?.trim() ?: "" else ""
-                giftCardItems.add(GiftCardItemState(initialBrand = guessedBrand, initialCustomBrand = customBrand, initialAmount = amountStr))
-            }
-        } else {
-            giftCardItems.clear()
-        }
-    }
-
+    // Recurrence state
     val rep = remember(initialTransaction, allRepetitiveTransactions) {
         initialTransaction?.repetitiveId?.let { id -> allRepetitiveTransactions.find { it.id == id } }
     }
+    var isRepeat by remember(rep?.id) { mutableStateOf(rep != null) }
+    var frequency by remember(rep?.id) { mutableStateOf(rep?.frequency ?: "MONTHLY") }
+    var interval by remember(rep?.id) { mutableIntStateOf(rep?.interval ?: 1) }
+    var endDate by remember(rep?.id) { mutableStateOf(rep?.endDate) }
+    var occurrences by remember(rep?.id) { mutableStateOf(rep?.occurrences) }
+    var dayOfWeek by remember(rep?.id) { mutableStateOf(rep?.dayOfWeek) }
+    var dayOfMonth by remember(rep?.id) { mutableStateOf(rep?.dayOfMonth ?: 1) }
+    var reflectionTiming by remember(rep?.id) { mutableStateOf(rep?.reflectionTiming ?: "ON_DATE") }
 
-    // Default to false when editing so only the single transaction instance is edited.
-    // The user can toggle Repeat ON if they wish to update the recurring template as well.
-    var isRepeat by remember { mutableStateOf(false) }
-    var frequency by remember { mutableStateOf(rep?.frequency ?: "MONTHLY") }
-    var interval by remember { mutableIntStateOf(rep?.interval ?: 1) }
-    var endDate by remember { mutableStateOf(rep?.endDate) }
-    var occurrences by remember { mutableStateOf(rep?.occurrences) }
-    var dayOfWeek by remember { mutableStateOf(rep?.dayOfWeek) }
-    var dayOfMonth by remember { mutableStateOf(rep?.dayOfMonth) }
-    var reflectionTiming by remember { mutableStateOf(rep?.reflectionTiming ?: "ON_DATE") }
+    // Active field bottom sheet state (survives rotation)
+    var activeField by rememberSaveable { mutableStateOf(EntryActiveField.NONE) }
 
-    var amountError by remember { mutableStateOf<String?>(null) }
-    var accountError by remember { mutableStateOf<String?>(null) }
-    var categoryError by remember { mutableStateOf<String?>(null) }
-    var descriptionError by remember { mutableStateOf<String?>(null) }
-    var toAccountError by remember { mutableStateOf<String?>(null) }
-
-    var showCalculator by remember { mutableStateOf(false) }
-    var showAccountSelector by remember { mutableStateOf(false) }
-    var showBudgetBookSelector by remember { mutableStateOf(false) }
-    var showToAccountSelector by remember { mutableStateOf(false) }
-    var showCategorySelector by remember { mutableStateOf(false) }
     var showDeleteConfirmation by remember { mutableStateOf(false) }
-    var showDatePicker by remember { mutableStateOf(false) }
-    var showTemplatesSheet by remember { mutableStateOf(false) }
+    var showDatePickerDialog by remember { mutableStateOf(false) }
     var showSaveTemplateSheet by remember { mutableStateOf(false) }
+    var showLoadTemplatesSheet by remember { mutableStateOf(false) }
+
+    // Add-new-category sheet state
+    var showAddCategorySheet by remember { mutableStateOf(false) }
+    var addCategoryParentId by remember { mutableStateOf<Long?>(null) }
+    var isSavingCategory by remember { mutableStateOf(false) }
 
     val datePickerState = rememberDatePickerState(initialSelectedDateMillis = timestamp)
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val dateTimeFormat = remember { SimpleDateFormat("EEE, dd MMM • hh:mm a", Locale.US) }
-    val amountFocusRequester = remember { FocusRequester() }
-    val descriptionFocusRequester = remember { FocusRequester() }
-    var isDescriptionFocused by remember { mutableStateOf(false) }
-    
-    val noteBringIntoViewRequester = remember { BringIntoViewRequester() }
-    val recurringBringIntoViewRequester = remember { BringIntoViewRequester() }
-    val occurrencesBringIntoViewRequester = remember { BringIntoViewRequester() }
-    val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
 
+    val titleFocusRequester = remember { FocusRequester() }
+    val noteFocusRequester = remember { FocusRequester() }
+    val noteBringIntoViewRequester = remember { BringIntoViewRequester() }
+
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
     val isEditing = initialTransaction != null && initialTransaction.id != 0L
 
-    var isReady by remember { mutableStateOf(false) }
+    var bottomContainerHeightPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val bottomContainerHeightDp = with(density) { bottomContainerHeightPx.toDp() }
+
+    val dateBudgetBringIntoViewRequester = remember { BringIntoViewRequester() }
+    val recurringBringIntoViewRequester = remember { BringIntoViewRequester() }
+
+    val amountEvalResult = remember(amountExpression) { evaluateAmountExpression(amountExpression) }
+    val evaluatedAmount: BigDecimal? = (amountEvalResult as? AmountEvalResult.Valid)?.value
+    val isDivideByZero = amountEvalResult is AmountEvalResult.DivideByZero
+    val displayAmountValue = evaluatedAmount ?: BigDecimal.ZERO
+    val amountDisplayText = remember(displayAmountValue) { formatIndianCurrency(displayAmountValue) }
+
     LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(250.milliseconds)
-        isReady = true
-        kotlinx.coroutines.delay(100.milliseconds)
-        if (initialTransaction == null) {
-            amountFocusRequester.requestFocus()
+        if (!isEditing) {
+            delay(150.milliseconds)
+            activeField = EntryActiveField.TITLE
+            titleFocusRequester.requestFocus()
             keyboardController?.show()
         }
     }
 
-    if (!isReady) {
-        Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-            // Optional: minimal placeholder top bar
-            Surface(modifier = Modifier.fillMaxWidth().height(64.dp), color = MaterialTheme.colorScheme.surface) {}
+    LaunchedEffect(activeField, bottomContainerHeightPx) {
+        if (activeField == EntryActiveField.NONE) return@LaunchedEffect
+
+        delay(150.milliseconds)
+
+        when (activeField) {
+            EntryActiveField.NOTE -> {
+                noteBringIntoViewRequester.bringIntoView()
+            }
+            EntryActiveField.DATE,
+            EntryActiveField.BUDGET_BOOK -> {
+                dateBudgetBringIntoViewRequester.bringIntoView()
+            }
+            EntryActiveField.RECURRING_FREQUENCY,
+            EntryActiveField.RECURRING_INTERVAL,
+            EntryActiveField.RECURRING_DAY_OF_MONTH,
+            EntryActiveField.RECURRING_UNTIL,
+            EntryActiveField.RECURRING_OCCURRENCES -> {
+                recurringBringIntoViewRequester.bringIntoView()
+                scrollState.animateScrollTo(scrollState.maxValue)
+            }
+            else -> Unit
         }
-    } else {
-        Column(modifier = Modifier.fillMaxSize()) {
-            Scaffold(
-                modifier = Modifier.weight(1f),
-                topBar = {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.statusBarsPadding()
-                    ) {
-                        TopAppBar(
-                            title = { 
-                                Column {
-                                    Text(if (!isEditing) "New Entry" else "Edit Entry", fontWeight = FontWeight.Bold)
-                                    if (isEditing) {
-                                        val currentBook = budgetBooks.find { it.id == selectedBudgetBookId }
-                                        if (currentBook != null) {
-                                            Text(
-                                                text = "Book: ${currentBook.name}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    }
+    }
+
+    BackHandler(enabled = activeField != EntryActiveField.NONE && !showAddCategorySheet) {
+        activeField = EntryActiveField.NONE
+        focusManager.clearFocus()
+    }
+
+    fun getFirstEmptyRequiredField(): EntryActiveField {
+        val amountValid = amountEvalResult is AmountEvalResult.Valid &&
+                amountEvalResult.value > BigDecimal.ZERO
+        if (!amountValid) return EntryActiveField.AMOUNT
+        if (selectedAccountId == -1L) return EntryActiveField.ACCOUNT
+        if (type != "TRANSFER" && selectedCategoryName.isEmpty()) return EntryActiveField.CATEGORY
+        if (type == "TRANSFER" && toAccountId == -1L) return EntryActiveField.TO_ACCOUNT
+        return EntryActiveField.NONE
+    }
+
+    fun normalizeAmountExpressionIfValid() {
+        val res = evaluateAmountExpression(amountExpression)
+        if (res is AmountEvalResult.Valid) {
+            amountExpression = res.value.toPlainExpressionString()
+        }
+        justEvaluated = false
+    }
+
+    fun advanceToNextStep(current: EntryActiveField) {
+        when (current) {
+            EntryActiveField.TITLE -> {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+                activeField = EntryActiveField.AMOUNT
+            }
+            EntryActiveField.AMOUNT -> {
+                val res = evaluateAmountExpression(amountExpression)
+                if (res is AmountEvalResult.Valid) {
+                    amountExpression = res.value.toPlainExpressionString()
+                    justEvaluated = false
+                    activeField = EntryActiveField.ACCOUNT
+                } else {
+                    activeField = EntryActiveField.AMOUNT
+                }
+            }
+            EntryActiveField.ACCOUNT -> {
+                val nextRequired = getFirstEmptyRequiredField()
+                activeField = if (nextRequired != EntryActiveField.NONE) nextRequired else EntryActiveField.NONE
+            }
+            EntryActiveField.CATEGORY, EntryActiveField.TO_ACCOUNT -> {
+                val nextRequired = getFirstEmptyRequiredField()
+                if (nextRequired != EntryActiveField.NONE && nextRequired != EntryActiveField.NOTE) {
+                    activeField = nextRequired
+                } else {
+                    activeField = EntryActiveField.NONE
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                }
+            }
+            EntryActiveField.NOTE -> {
+                activeField = EntryActiveField.NONE
+                focusManager.clearFocus()
+                keyboardController?.hide()
+            }
+            EntryActiveField.DATE, EntryActiveField.BUDGET_BOOK -> {
+                val nextRequired = getFirstEmptyRequiredField()
+                activeField = nextRequired
+            }
+            EntryActiveField.RECURRING_FREQUENCY -> activeField = EntryActiveField.RECURRING_INTERVAL
+            EntryActiveField.RECURRING_INTERVAL -> activeField = EntryActiveField.RECURRING_DAY_OF_MONTH
+            EntryActiveField.RECURRING_DAY_OF_MONTH -> activeField = EntryActiveField.RECURRING_UNTIL
+            EntryActiveField.RECURRING_UNTIL -> activeField = EntryActiveField.RECURRING_OCCURRENCES
+            EntryActiveField.RECURRING_OCCURRENCES -> activeField = EntryActiveField.NONE
+            EntryActiveField.NONE -> {}
+        }
+    }
+
+    val isAmountValid = amountEvalResult is AmountEvalResult.Valid &&
+            amountEvalResult.value > BigDecimal.ZERO
+    val isAccountValid = selectedAccountId != -1L
+    val isCategoryValid = type == "TRANSFER" || selectedCategoryName.isNotEmpty()
+    val isToAccountValid = type != "TRANSFER" || (toAccountId != -1L && toAccountId != selectedAccountId)
+    val isEntryValid = isAmountValid && isAccountValid && isCategoryValid && isToAccountValid
+
+    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+        Scaffold(
+            topBar = {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.statusBarsPadding()
+                ) {
+                    TopAppBar(
+                        title = {
+                            Text(
+                                text = if (!isEditing) "New entry" else "Edit entry",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = {
+                                if (activeField != EntryActiveField.NONE) {
+                                    activeField = EntryActiveField.NONE
+                                    focusManager.clearFocus()
+                                } else {
+                                    onDismiss()
                                 }
-                            },
-                            navigationIcon = {
-                                IconButton(onClick = onDismiss) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                                }
-                            },
-                            actions = {
-                                IconButton(onClick = { showSaveTemplateSheet = true }) {
+                            }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                            }
+                        },
+                        actions = {
+                            IconButton(onClick = { showSaveTemplateSheet = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.StarBorder,
+                                    contentDescription = "Save as Template",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            IconButton(onClick = { showLoadTemplatesSheet = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.Style,
+                                    contentDescription = "Load Template",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (isEditing) {
+                                IconButton(onClick = { showDeleteConfirmation = true }) {
                                     Icon(
-                                        Icons.Default.Style,
-                                        contentDescription = "Save as Template",
-                                        tint = MaterialTheme.colorScheme.primary
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete Entry",
+                                        tint = MaterialTheme.colorScheme.error
                                     )
                                 }
-                                if (isEditing) {
-                                    IconButton(onClick = { showDeleteConfirmation = true }) {
-                                        Icon(
-                                            Icons.Default.Delete,
-                                            contentDescription = "Delete", 
-                                            tint = MaterialTheme.colorScheme.error
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
+                    )
+                }
+            },
+            contentWindowInsets = WindowInsets(0.dp)
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .padding(innerPadding)
+                    .fillMaxSize()
+                    .padding(bottom = bottomContainerHeightDp + 16.dp)
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                ) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        val types = listOf(
+                            Triple("EXPENSE", "Expense", Color(0xFF81C784)),
+                            Triple("INCOME", "Income", Color(0xFF81C784)),
+                            Triple("TRANSFER", "Transfer", Color(0xFFF3A66B))
+                        )
+
+                        types.forEach { (typeCode, label, activeColor) ->
+                            val isSelected = type == typeCode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .padding(4.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isSelected) activeColor.copy(alpha = 0.25f) else Color.Transparent)
+                                    .clickable {
+                                        type = typeCode
+                                        if (typeCode == "TRANSFER") {
+                                            selectedCategoryName = "Transfer"
+                                            selectedSubCategoryName = null
+                                        } else if (selectedCategoryName == "Transfer") {
+                                            selectedCategoryName = ""
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) activeColor else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val isTitleActive = activeField == EntryActiveField.TITLE
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .clickable {
+                            activeField = EntryActiveField.TITLE
+                            titleFocusRequester.requestFocus()
+                            keyboardController?.show()
+                        },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
+                    border = BorderStroke(
+                        width = if (isTitleActive) 2.dp else 1.dp,
+                        color = if (isTitleActive) Color(0xFFF3A66B) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("✏️", fontSize = 16.sp)
+                        BasicTextField(
+                            value = description,
+                            onValueChange = { description = it },
+                            textStyle = TextStyle(
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Text,
+                                imeAction = ImeAction.Next
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onNext = { advanceToNextStep(EntryActiveField.TITLE) }
+                            ),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(titleFocusRequester)
+                                .onFocusChanged {
+                                    if (it.isFocused) activeField = EntryActiveField.TITLE
+                                },
+                            decorationBox = { innerTextField ->
+                                Box(contentAlignment = Alignment.CenterStart) {
+                                    if (description.isEmpty()) {
+                                        Text(
+                                            text = "Title",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                                         )
                                     }
+                                    innerTextField()
                                 }
-                            },
-                            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
+                            }
                         )
                     }
-                },
-                contentWindowInsets = WindowInsets(0.dp),
-                bottomBar = {}
-            ) { innerPadding ->
-                LazyColumn(
-                    state = listState,
+                }
+
+                val isAmountActive = activeField == EntryActiveField.AMOUNT
+                val amountFontSize = when {
+                    amountDisplayText.length <= 8 -> 36.sp
+                    amountDisplayText.length <= 11 -> 30.sp
+                    amountDisplayText.length <= 14 -> 24.sp
+                    amountDisplayText.length <= 18 -> 20.sp
+                    else -> 16.sp
+                }
+
+                Surface(
                     modifier = Modifier
-                        .padding(innerPadding)
-                        .fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = Dimens.SpacingLarge,
-                        end = Dimens.SpacingLarge,
-                        top = Dimens.SpacingLarge,
-                        bottom = Dimens.SpacingLarge
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)
+                        .fillMaxWidth()
+                        .height(72.dp)
+                        .clickable {
+                            activeField = EntryActiveField.AMOUNT
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
+                    border = BorderStroke(
+                        width = if (isAmountActive) 2.dp else 1.dp,
+                        color = if (isAmountActive) Color(0xFFF3A66B) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                    )
                 ) {
-                    // Item 0: Type Selector
-                    item {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            border = androidx.compose.foundation.BorderStroke(
-                                width = 1.dp,
-                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = amountDisplayText,
+                            style = TextStyle(
+                                fontSize = amountFontSize,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center
                             ),
-                            color = Color.Transparent
-                        ) {
-                            Row(modifier = Modifier.fillMaxSize()) {
-                                val types = listOf(
-                                    Triple("INCOME", "Income", Color(0xFF81C784)),
-                                    Triple("EXPENSE", "Expense", Color(0xFFE57373)),
-                                    Triple("TRANSFER", "Transfer", MaterialTheme.colorScheme.outline)
-                                )
-                                
-                                types.forEachIndexed { index, (typeCode, label, color) ->
-                                    val isSelected = type == typeCode
-                                    val isLast = index == types.size - 1
-                                    
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight()
-                                            .background(if (isSelected) color else Color.Transparent)
-                                            .clickable { 
-                                                type = typeCode
-                                                if (typeCode == "TRANSFER") isRepeat = false
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    
-                                    if (!isLast) {
-                                        VerticalDivider(
-                                            modifier = Modifier.fillMaxHeight(),
-                                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Clip
+                        )
                     }
+                }
 
-                    // Item 1: Amount Section
-                    item {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = "Amount",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-                            
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 48.dp),
-                                shape = RoundedCornerShape(16.dp),
-                                border = androidx.compose.foundation.BorderStroke(
-                                    width = 2.dp,
-                                    color = if (amountError != null) MaterialTheme.colorScheme.error 
-                                            else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                                ),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.1f)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = currencySim,
-                                        style = TextStyle(
-                                            fontSize = 32.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                                        )
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    
-                                    Box(modifier = Modifier.weight(1f)) {
-                                        BasicTextField(
-                                            value = amountStr,
-                                            onValueChange = { 
-                                                amountStr = it
-                                                if (amountError != null) amountError = null
-                                            },
-                                            textStyle = TextStyle(
-                                                fontSize = 32.sp, 
-                                                fontWeight = FontWeight.Bold, 
-                                                color = if (amountError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface, 
-                                                textAlign = TextAlign.Start
-                                            ),
-                                            keyboardOptions = KeyboardOptions(
-                                                keyboardType = KeyboardType.Number,
-                                                imeAction = ImeAction.Next
-                                            ),
-                                            keyboardActions = KeyboardActions(
-                                                onNext = { 
-                                                    if (selectedAccountId == -1L) {
-                                                        showAccountSelector = true
-                                                    } else if (type != "TRANSFER" && selectedCategoryName.isEmpty()) {
-                                                        showCategorySelector = true
-                                                    } else if (type == "TRANSFER" && toAccountId == -1L) {
-                                                        showToAccountSelector = true
-                                                    } else if (description.isEmpty()) {
-                                                        descriptionFocusRequester.requestFocus()
-                                                    } else {
-                                                        focusManager.clearFocus()
-                                                    }
-                                                }
-                                            ),
-                                            singleLine = true,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .focusRequester(amountFocusRequester),
-                                            decorationBox = { innerTextField ->
-                                                Box(contentAlignment = Alignment.CenterStart) {
-                                                    if (amountStr.isEmpty()) {
-                                                        Text(
-                                                            text = "0",
-                                                            style = TextStyle(
-                                                                fontSize = 32.sp, 
-                                                                fontWeight = FontWeight.Bold, 
-                                                                color = MaterialTheme.colorScheme.outline
-                                                            )
-                                                        )
-                                                    }
-                                                    innerTextField()
-                                                }
-                                            }
-                                        )
-                                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val acc = accounts.find { it.id == selectedAccountId }
+                    FieldTile(
+                        label = if (type == "TRANSFER") "From account" else "Account",
+                        value = acc?.name ?: "Select",
+                        icon = Icons.Default.AccountBalanceWallet,
+                        isActive = activeField == EntryActiveField.ACCOUNT,
+                        isError = !isAccountValid && activeField != EntryActiveField.NONE,
+                        onClick = {
+                            activeField = EntryActiveField.ACCOUNT
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
 
-                                    VerticalDivider(
-                                        modifier = Modifier.height(24.dp).padding(horizontal = 8.dp),
-                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
-                                    )
+                    if (type != "TRANSFER") {
+                        val catDisplay = if (!selectedSubCategoryName.isNullOrEmpty()) {
+                            "$selectedCategoryName / $selectedSubCategoryName"
+                        } else selectedCategoryName.ifEmpty { "Select" }
 
-                                    IconButton(
-                                        onClick = { showCalculator = true },
-                                        modifier = Modifier.size(40.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Calculate,
-                                            contentDescription = "Calculator",
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            
-                            amountError?.let {
-                                Text(
-                                    text = it,
-                                    color = MaterialTheme.colorScheme.error,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    // Item 2: Field Cards
-                    item {
-                        SecondaryCard(modifier = Modifier.animateContentSize()) {
-                            Column {
-                                val selectedBook = budgetBooks.find { it.id == selectedBudgetBookId }
-                                FieldRow(
-                                    icon = Icons.Default.Book,
-                                    label = "Budget Book",
-                                    value = selectedBook?.name ?: "Select",
-                                    onClick = { showBudgetBookSelector = true }
-                                )
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 52.dp),
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                                )
-                                val selectedAccount = accounts.find { it.id == selectedAccountId }
-                                FieldRow(
-                                    icon = selectedAccount?.let { AccountUtils.getAccountIcon(it.iconName) } ?: Icons.Default.AccountBalanceWallet,
-                                    label = "Account",
-                                    value = selectedAccount?.name ?: "Select",
-                                    errorText = accountError,
-                                    onClick = { showAccountSelector = true }
-                                )
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 52.dp),
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                                )
-                                if (type != "TRANSFER") {
-                                    val parentCat = categories.find { it.name == selectedCategoryName && it.type == type && it.parentId == null }
-                                    val subCat = if (selectedSubCategoryName != null) {
-                                        categories.find { it.name == selectedSubCategoryName && it.type == type && it.parentId == parentCat?.id }
-                                    } else null
-                                    
-                                    val displayCat = subCat ?: parentCat
-                                    val iconName = displayCat?.iconName ?: "Label"
-                                    val isEmoji = iconName.isNotEmpty() && !CategoryUtils.iconList.contains(iconName)
-                                    val isSelected = selectedCategoryName.isNotEmpty()
-                                    val catColor = if (isSelected) displayCat?.color?.let { Color(it) } ?: Color(0xFFF3A66B) else MaterialTheme.colorScheme.onSurface
-                                    
-                                    FieldRow(
-                                        customIcon = {
-                                            if (isEmoji) {
-                                                Text(text = iconName, fontSize = 16.sp)
-                                            } else {
-                                                Icon(
-                                                    CategoryUtils.getCategoryIcon(iconName), 
-                                                    null, 
-                                                    tint = if (categoryError != null) MaterialTheme.colorScheme.error else (if (isSelected) catColor else MaterialTheme.colorScheme.outline),
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
-                                        },
-                                        label = "Category",
-                                        value = if (selectedSubCategoryName != null) "$selectedCategoryName/$selectedSubCategoryName" else selectedCategoryName.ifEmpty { "Select" },
-                                        valueColor = catColor,
-                                        errorText = categoryError,
-                                        onClick = { showCategorySelector = true }
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(start = 52.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                                    )
-                                } else {
-                                    val toAccount = accounts.find { it.id == toAccountId }
-                                    FieldRow(
-                                        icon = toAccount?.let { AccountUtils.getAccountIcon(it.iconName) } ?: Icons.AutoMirrored.Filled.Login,
-                                        label = "To Account",
-                                        value = toAccount?.name ?: "Select To Account",
-                                        errorText = toAccountError,
-                                        onClick = { showToAccountSelector = true }
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(start = 52.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                                    )
-                                }
-                                FieldRow(
-                                    icon = Icons.Default.CalendarToday,
-                                    label = "Date",
-                                    value = dateTimeFormat.format(Date(timestamp)),
-                                    onClick = { showDatePicker = true }
-                                )
-                            }
-                        }
-                    }
-
-                    // Item 3: Credit Card Toggle
-                    if (showCcPaymentToggle) {
-                        item {
-                            SecondaryCard {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(Dimens.SpacingLarge),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Credit Card Payment", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                        Text("Track this transfer as a bill payment", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    Switch(
-                                        checked = isCreditCardPayment,
-                                        onCheckedChange = { isCreditCardPayment = it }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Gift Cards Section for Transfer to Gift Card
-                    if (isTransferToGiftCard) {
-                        itemsIndexed(
-                            items = giftCardItems,
-                            key = { _, item -> item.id }
-                        ) { index, item ->
-                            val isExpanded = item.isExpanded
-                            val cardTitle = when {
-                                item.brand == GiftCardBrand.OTHER && item.customBrandName.isNotBlank() -> item.customBrandName
-                                else -> item.brand.displayName
-                            }
-                            val amountText = item.amount.ifEmpty { "0" }
-                            val codeText = item.code.ifEmpty { "No code" }
-
-                            SecondaryCard(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .animateItemPlacement()
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(Dimens.SpacingLarge)
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { item.isExpanded = !item.isExpanded },
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(32.dp)
-                                                    .clip(CircleShape)
-                                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.CardGiftcard,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                            Column {
-                                                Text(
-                                                    text = if (giftCardItems.size == 1) "Gift Card Details" else "Gift Card #${index + 1}: $cardTitle",
-                                                    style = MaterialTheme.typography.titleMedium,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                                Text(
-                                                    text = "Amount: $currencySim$amountText • Code: $codeText",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        }
-
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            if (giftCardItems.size > 1) {
-                                                IconButton(
-                                                    onClick = {
-                                                        giftCardItems.removeAt(index)
-                                                        val sum = giftCardItems.sumOf { it.amount.toDoubleOrNull() ?: 0.0 }
-                                                        if (sum > 0.0) {
-                                                            amountStr = if (sum % 1.0 == 0.0) sum.toInt().toString() else String.format(Locale.US, "%.2f", sum)
-                                                        }
-                                                    }
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.DeleteOutline,
-                                                        contentDescription = "Remove Gift Card",
-                                                        tint = MaterialTheme.colorScheme.error
-                                                    )
-                                                }
-                                            }
-                                            IconButton(onClick = { item.isExpanded = !item.isExpanded }) {
-                                                Icon(
-                                                    imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                                    contentDescription = if (isExpanded) "Collapse" else "Expand"
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    if (isExpanded) {
-                                        Spacer(modifier = Modifier.height(Dimens.SpacingMedium))
-
-                                        // Brand ExposedDropdownMenuBox
-                                        ExposedDropdownMenuBox(
-                                            expanded = item.brandExpanded,
-                                            onExpandedChange = { item.brandExpanded = !item.brandExpanded }
-                                        ) {
-                                            OutlinedTextField(
-                                                value = item.brand.displayName,
-                                                onValueChange = {},
-                                                readOnly = true,
-                                                label = { Text("Brand") },
-                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = item.brandExpanded) },
-                                                modifier = Modifier.fillMaxWidth().menuAnchor(),
-                                                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                                            )
-                                            ExposedDropdownMenu(
-                                                expanded = item.brandExpanded,
-                                                onDismissRequest = { item.brandExpanded = false }
-                                            ) {
-                                                GiftCardBrand.entries.forEach { b ->
-                                                    DropdownMenuItem(
-                                                        text = { Text(b.displayName) },
-                                                        onClick = {
-                                                            item.brand = b
-                                                            item.brandExpanded = false
-                                                            item.brandError = null
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                        }
-
-                                        if (item.brand == GiftCardBrand.OTHER) {
-                                            Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-                                            OutlinedTextField(
-                                                value = item.customBrandName,
-                                                onValueChange = {
-                                                    item.customBrandName = it
-                                                    if (item.brandError != null) item.brandError = null
-                                                },
-                                                label = { Text("Custom Brand Name") },
-                                                modifier = Modifier.fillMaxWidth(),
-                                                isError = item.brandError != null,
-                                                supportingText = item.brandError?.let { err -> { Text(err) } },
-                                                singleLine = true
-                                            )
-                                        }
-
-                                        Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-
-                                        // Code
-                                        OutlinedTextField(
-                                            value = item.code,
-                                            onValueChange = {
-                                                item.code = it
-                                                if (item.codeError != null) item.codeError = null
-                                            },
-                                            label = { Text("Gift Card Code") },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .focusRequester(item.codeFocusRequester),
-                                            isError = item.codeError != null,
-                                            supportingText = item.codeError?.let { err -> { Text(err) } },
-                                            singleLine = true
-                                        )
-
-                                        LaunchedEffect(item.isExpanded) {
-                                            if (item.isExpanded && item.code.isEmpty()) {
-                                                delay(100)
-                                                try {
-                                                    item.codeFocusRequester.requestFocus()
-                                                } catch (_: Exception) {}
-                                            }
-                                        }
-
-                                        Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-
-                                        // Amount
-                                        OutlinedTextField(
-                                            value = item.amount,
-                                            onValueChange = { newValue ->
-                                                if (newValue.isEmpty() || newValue.toDoubleOrNull() != null) {
-                                                    item.amount = newValue
-                                                    if (item.amountError != null) item.amountError = null
-                                                    val sum = giftCardItems.sumOf { it.amount.toDoubleOrNull() ?: 0.0 }
-                                                    if (sum > 0.0) {
-                                                        amountStr = if (sum % 1.0 == 0.0) sum.toInt().toString() else String.format(Locale.US, "%.2f", sum)
-                                                    }
-                                                }
-                                            },
-                                            label = { Text("Card Amount") },
-                                            modifier = Modifier.fillMaxWidth(),
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                            isError = item.amountError != null,
-                                            supportingText = item.amountError?.let { err -> { Text(err) } },
-                                            singleLine = true
-                                        )
-
-                                        Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-
-                                        // Validity (Days)
-                                        val validityPresets = listOf("90", "180", "365", "730", "Custom")
-                                        ExposedDropdownMenuBox(
-                                            expanded = item.validityExpanded,
-                                            onExpandedChange = { item.validityExpanded = !item.validityExpanded }
-                                        ) {
-                                            OutlinedTextField(
-                                                value = if (item.validityDays in validityPresets.dropLast(1)) "${item.validityDays} Days" else "Custom",
-                                                onValueChange = {},
-                                                readOnly = true,
-                                                label = { Text("Validity") },
-                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = item.validityExpanded) },
-                                                modifier = Modifier.fillMaxWidth().menuAnchor(),
-                                                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                                            )
-                                            ExposedDropdownMenu(
-                                                expanded = item.validityExpanded,
-                                                onDismissRequest = { item.validityExpanded = false }
-                                            ) {
-                                                validityPresets.forEach { preset ->
-                                                    DropdownMenuItem(
-                                                        text = { Text(if (preset == "Custom") "Custom" else "$preset Days") },
-                                                        onClick = {
-                                                            if (preset != "Custom") {
-                                                                item.validityDays = preset
-                                                                item.validityError = null
-                                                            }
-                                                            item.validityExpanded = false
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                        }
-
-                                        if (item.validityDays !in validityPresets.dropLast(1)) {
-                                            Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-                                            OutlinedTextField(
-                                                value = item.validityDays,
-                                                onValueChange = {
-                                                    if (it.isEmpty() || it.toIntOrNull() != null) {
-                                                        item.validityDays = it
-                                                        if (item.validityError != null) item.validityError = null
-                                                    }
-                                                },
-                                                label = { Text("Custom Validity (Days)") },
-                                                modifier = Modifier.fillMaxWidth(),
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                                isError = item.validityError != null,
-                                                supportingText = item.validityError?.let { err -> { Text(err) } },
-                                                singleLine = true
-                                            )
-                                        }
-
-                                        Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-
-                                        // Note
-                                        OutlinedTextField(
-                                            value = item.note,
-                                            onValueChange = { item.note = it },
-                                            label = { Text("Note (Optional)") },
-                                            modifier = Modifier.fillMaxWidth(),
-                                            singleLine = true
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        item {
-                            OutlinedButton(
-                                onClick = {
-                                    val lastBrand = giftCardItems.lastOrNull()?.brand ?: GiftCardBrand.AMAZON_PAY
-                                    val lastCustomBrand = giftCardItems.lastOrNull()?.customBrandName ?: ""
-                                    giftCardItems.add(
-                                        GiftCardItemState(
-                                            initialBrand = lastBrand,
-                                            initialCustomBrand = lastCustomBrand,
-                                            initialIsExpanded = true
-                                        )
-                                    )
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Add Another Gift Card")
-                            }
-                        }
-                    }
-
-                    // Item 4: Note Section
-                    item {
-                        OutlinedTextField(
-                            value = description,
-                            onValueChange = { 
-                                description = it
-                                if (descriptionError != null) descriptionError = null
+                        FieldTile(
+                            label = "Category",
+                            value = catDisplay,
+                            icon = Icons.Default.Label,
+                            isActive = activeField == EntryActiveField.CATEGORY,
+                            isError = !isCategoryValid && activeField != EntryActiveField.NONE,
+                            onClick = {
+                                activeField = EntryActiveField.CATEGORY
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
                             },
-                            placeholder = { Text("Add a note...") },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(descriptionFocusRequester)
-                                .bringIntoViewRequester(noteBringIntoViewRequester)
-                                .onFocusChanged { 
-                                    isDescriptionFocused = it.isFocused
-                                    if (it.isFocused) {
-                                        scope.launch {
-                                            delay(150)
-                                            noteBringIntoViewRequester.bringIntoView()
-                                        }
-                                    }
-                                },
-                            leadingIcon = { Icon(Icons.Outlined.Notes, null) },
-                            shape = RoundedCornerShape(16.dp),
-                            isError = descriptionError != null,
-                            supportingText = {
-                                descriptionError?.let { Text(it) }
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        val toAcc = accounts.find { it.id == toAccountId }
+                        FieldTile(
+                            label = "To account",
+                            value = toAcc?.name ?: "Select",
+                            icon = Icons.AutoMirrored.Filled.Login,
+                            isActive = activeField == EntryActiveField.TO_ACCOUNT,
+                            isError = !isToAccountValid && activeField != EntryActiveField.NONE,
+                            onClick = {
+                                activeField = EntryActiveField.TO_ACCOUNT
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
                             },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bringIntoViewRequester(dateBudgetBringIntoViewRequester),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val dateStr = remember(timestamp) {
+                        val now = Calendar.getInstance()
+                        val target = Calendar.getInstance().apply { timeInMillis = timestamp }
+                        if (now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+                            now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)) {
+                            "Today"
+                        } else {
+                            SimpleDateFormat("dd MMM", Locale.US).format(Date(timestamp))
+                        }
+                    }
+
+                    FieldTile(
+                        label = "Date",
+                        value = dateStr,
+                        icon = Icons.Default.CalendarToday,
+                        isActive = activeField == EntryActiveField.DATE,
+                        onClick = {
+                            activeField = EntryActiveField.DATE
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    val selectedBook = budgetBooks.find { it.id == selectedBudgetBookId }
+                    FieldTile(
+                        label = "Budget",
+                        value = selectedBook?.name ?: "Select",
+                        icon = Icons.Default.Book,
+                        isActive = activeField == EntryActiveField.BUDGET_BOOK,
+                        onClick = {
+                            activeField = EntryActiveField.BUDGET_BOOK
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                val isNoteActive = activeField == EntryActiveField.NOTE
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .bringIntoViewRequester(noteBringIntoViewRequester)
+                        .clickable {
+                            activeField = EntryActiveField.NOTE
+                            noteFocusRequester.requestFocus()
+                            keyboardController?.show()
+                        },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
+                    border = BorderStroke(
+                        width = if (isNoteActive) 2.dp else 1.dp,
+                        color = if (isNoteActive) Color(0xFFF3A66B) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("📝", fontSize = 16.sp)
+                        BasicTextField(
+                            value = note,
+                            onValueChange = { note = it },
+                            textStyle = TextStyle(
+                                fontSize = 15.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Text,
                                 imeAction = ImeAction.Done
                             ),
-                            keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.1f),
-                                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.1f),
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                                focusedBorderColor = Color(0xFFF3A66B)
-                            )
+                            keyboardActions = KeyboardActions(
+                                onDone = { advanceToNextStep(EntryActiveField.NOTE) }
+                            ),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(noteFocusRequester)
+                                .onFocusChanged {
+                                    if (it.isFocused) {
+                                        activeField = EntryActiveField.NOTE
+                                    }
+                                },
+                            decorationBox = { innerTextField ->
+                                Box(contentAlignment = Alignment.CenterStart) {
+                                    if (note.isEmpty()) {
+                                        Text(
+                                            text = "Note (additional details)",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                        )
+                                    }
+                                    innerTextField()
+                                }
+                            }
                         )
                     }
+                }
 
-                    // Item 5: Recurring Section
-                    if (type != "TRANSFER") {
-                        item {
-                            SecondaryCard(
-                                modifier = Modifier.bringIntoViewRequester(recurringBringIntoViewRequester)
+                if (showCcPaymentToggle) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Column(modifier = Modifier.padding(Dimens.SpacingLarge), verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.size(40.dp).clip(CircleShape).background(Color(0xFFF3A66B).copy(alpha = 0.1f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(Icons.Default.Sync, null, tint = Color(0xFFF3A66B), modifier = Modifier.size(20.dp))
-                                        }
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text("Make Recurring", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                            Text("Auto-repeat this entry on a schedule", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                        Switch(
-                                            checked = isRepeat, 
-                                            onCheckedChange = { isRepeat = it },
-                                            colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFFF3A66B), checkedTrackColor = Color(0xFF8B5D33))
-                                        )
-                                    }
-
-                                    if (isRepeat) {
-                                        Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-                                        RecurrenceOptionsView(
-                                            frequency = frequency,
-                                            onFrequencyChange = { frequency = it },
-                                            interval = interval,
-                                            onIntervalChange = { interval = it },
-                                            endDate = endDate,
-                                            onEndDateChange = { endDate = it },
-                                            occurrences = occurrences,
-                                            onOccurrencesChange = { occurrences = it },
-                                            dayOfWeek = dayOfWeek,
-                                            onDayOfWeekChange = { dayOfWeek = it },
-                                            dayOfMonth = dayOfMonth,
-                                            onDayOfMonthChange = { dayOfMonth = it },
-                                            reflectionTiming = reflectionTiming,
-                                            onReflectionTimingChange = { reflectionTiming = it },
-                                            onAnyFieldFocused = {
-                                                scope.launch {
-                                                    delay(150)
-                                                    recurringBringIntoViewRequester.bringIntoView()
-                                                }
-                                            },
-                                            occurrencesBringIntoViewRequester = occurrencesBringIntoViewRequester
-                                        )
-                                    }
+                                Text("💳", fontSize = 18.sp)
+                                Column {
+                                    Text("Credit card payment", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text("Track this transfer as a bill payment", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
+                            }
+                            Switch(
+                                checked = isCreditCardPayment,
+                                onCheckedChange = { isCreditCardPayment = it },
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFFF3A66B), checkedTrackColor = Color(0xFF8B5D33))
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bringIntoViewRequester(recurringBringIntoViewRequester),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text("🔁", fontSize = 18.sp)
+                                Text("Make recurring", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            }
+                            Switch(
+                                checked = isRepeat,
+                                onCheckedChange = { isRepeat = it },
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFFF3A66B), checkedTrackColor = Color(0xFF8B5D33))
+                            )
+                        }
+
+                        if (isRepeat) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FieldTile(
+                                    label = "Frequency",
+                                    value = frequency,
+                                    icon = Icons.Default.Sync,
+                                    isActive = activeField == EntryActiveField.RECURRING_FREQUENCY,
+                                    onClick = {
+                                        activeField = EntryActiveField.RECURRING_FREQUENCY
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FieldTile(
+                                    label = "Interval",
+                                    value = interval.toString(),
+                                    icon = Icons.Default.Tag,
+                                    isActive = activeField == EntryActiveField.RECURRING_INTERVAL,
+                                    onClick = {
+                                        activeField = EntryActiveField.RECURRING_INTERVAL
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FieldTile(
+                                    label = "Day of month",
+                                    value = dayOfMonth.toString(),
+                                    icon = Icons.Default.CalendarToday,
+                                    isActive = activeField == EntryActiveField.RECURRING_DAY_OF_MONTH,
+                                    onClick = {
+                                        activeField = EntryActiveField.RECURRING_DAY_OF_MONTH
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                val untilStr = endDate?.let { SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date(it)) } ?: "No end"
+                                FieldTile(
+                                    label = "Until (optional)",
+                                    value = untilStr,
+                                    icon = Icons.Default.HourglassEmpty,
+                                    isActive = activeField == EntryActiveField.RECURRING_UNTIL,
+                                    onClick = {
+                                        activeField = EntryActiveField.RECURRING_UNTIL
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                         }
                     }
                 }
             }
+        }
 
-            TransactionEntryActionBar(
-                modifier = Modifier
-                    .imePadding()
-                    .navigationBarsPadding(),
-                onTemplateClick = { showTemplatesSheet = true },
-                onSaveClick = {
-                    // Reset errors
-                    amountError = null
-                    accountError = null
-                    categoryError = null
-                    descriptionError = null
-                    toAccountError = null
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .background(MaterialTheme.colorScheme.surface)
+                .onSizeChanged { bottomContainerHeightPx = it.height }
+                .imePadding()
+                .then(
+                    if (WindowInsets.ime.getBottom(density) > 0)
+                        Modifier.consumeWindowInsets(WindowInsets.navigationBars)
+                    else Modifier
+                )
+        ) {
+            val showBottomSheet = activeField != EntryActiveField.NONE && activeField != EntryActiveField.NOTE
 
-                    val amount = amountStr.trim().toDoubleOrNull() ?: 0.0
-                    var hasError = false
+            AnimatedVisibility(
+                visible = showBottomSheet,
+                enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 8.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val headerTitle = when (activeField) {
+                                EntryActiveField.TITLE -> "Templates and recent"
+                                EntryActiveField.AMOUNT -> "Amount"
+                                EntryActiveField.ACCOUNT -> if (type == "TRANSFER") "From account" else "Account"
+                                EntryActiveField.TO_ACCOUNT -> "To account"
+                                EntryActiveField.CATEGORY -> "Category"
+                                EntryActiveField.DATE -> "Date and time"
+                                EntryActiveField.BUDGET_BOOK -> "Budget Book"
+                                EntryActiveField.RECURRING_FREQUENCY -> "Frequency"
+                                EntryActiveField.RECURRING_INTERVAL -> "Interval"
+                                EntryActiveField.RECURRING_DAY_OF_MONTH -> "Day of month"
+                                EntryActiveField.RECURRING_UNTIL -> "Until"
+                                EntryActiveField.RECURRING_OCCURRENCES -> "Occurrences"
+                                else -> ""
+                            }
 
-                    if (amount <= 0) {
-                        amountError = "Enter a valid amount greater than 0"
-                        hasError = true
-                    }
-                    if (selectedAccountId == -1L) {
-                        accountError = "Select an account"
-                        hasError = true
-                    }
-                    if (type != "TRANSFER" && selectedCategoryName.isEmpty()) {
-                        categoryError = "Select a category"
-                        hasError = true
-                    }
-                    if (type == "TRANSFER") {
-                        if (toAccountId == -1L) {
-                            toAccountError = "Select destination account"
-                            hasError = true
-                        } else if (toAccountId == selectedAccountId) {
-                            toAccountError = "Cannot transfer to the same account"
-                            hasError = true
-                        }
-                    }
+                            Text(
+                                text = headerTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
 
-                    if (isTransferToGiftCard) {
-                        if (giftCardItems.isEmpty()) {
-                            val guessedBrand = when {
-                                toAccount?.name?.contains("Amazon", ignoreCase = true) == true -> GiftCardBrand.AMAZON_PAY
-                                toAccount?.name?.contains("Flipkart", ignoreCase = true) == true -> GiftCardBrand.FLIPKART
-                                toAccount?.name?.contains("Myntra", ignoreCase = true) == true -> GiftCardBrand.MYNTRA
-                                toAccount?.name?.contains("Google", ignoreCase = true) == true || toAccount?.name?.contains("Play", ignoreCase = true) == true -> GiftCardBrand.GOOGLE_PLAY
-                                toAccount?.name?.contains("Paytm", ignoreCase = true) == true -> GiftCardBrand.PAYTM
-                                else -> GiftCardBrand.OTHER
-                            }
-                            val customBrand = if (guessedBrand == GiftCardBrand.OTHER) toAccount?.name?.replace(" Gift Card", "", ignoreCase = true)?.trim() ?: "" else ""
-                            giftCardItems.add(GiftCardItemState(initialBrand = guessedBrand, initialCustomBrand = customBrand, initialAmount = amountStr))
-                        }
-                        var gcHasError = false
-                        giftCardItems.forEach { item ->
-                            var itemHasError = false
-                            if (item.brand == GiftCardBrand.OTHER && item.customBrandName.isBlank()) {
-                                item.brandError = "Custom brand required"
-                                itemHasError = true
-                            }
-                            if (item.code.isBlank()) {
-                                item.codeError = "Card code required"
-                                itemHasError = true
-                            }
-                            val amt = item.amount.toDoubleOrNull() ?: 0.0
-                            if (amt <= 0.0) {
-                                item.amountError = "Must be > 0"
-                                itemHasError = true
-                            }
-                            val valDays = item.validityDays.toIntOrNull() ?: 0
-                            if (valDays <= 0) {
-                                item.validityError = "Required"
-                                itemHasError = true
-                            }
-                            if (itemHasError) {
-                                item.isExpanded = true
-                                gcHasError = true
-                            }
-                        }
-                        if (gcHasError) {
-                            hasError = true
-                        }
-                        if (description.trim().isEmpty() && toAccount != null) {
-                            description = "Transfer to ${toAccount.name}"
-                        }
-                    }
-
-                    if (description.trim().isEmpty()) {
-                        descriptionError = "Description is required"
-                        hasError = true
-                    }
-
-                    if (!hasError) {
-                        if (isTransferToGiftCard) {
-                            val giftCardDataList = giftCardItems.map { item ->
-                                GiftCardData(
-                                    brand = item.brand.name,
-                                    customBrandName = if (item.brand == GiftCardBrand.OTHER) item.customBrandName else null,
-                                    code = item.code,
-                                    amount = item.amount.toDoubleOrNull() ?: 0.0,
-                                    validityDays = item.validityDays.toIntOrNull() ?: 365,
-                                    note = item.note.ifBlank { null }
-                                )
-                            }
-                            if (!isEditing) {
-                                viewModel.addTransferWithGiftCards(
-                                    amount = amount,
-                                    dateTimeMs = timestamp,
-                                    fromAccountId = selectedAccountId,
-                                    toAccountId = toAccountId,
-                                    budgetBookId = selectedBudgetBookId,
-                                    description = description,
-                                    giftCardItems = giftCardDataList
-                                )
-                            } else {
-                                viewModel.updateTransferWithGiftCards(
-                                    transaction = initialTransaction.copy(
-                                        amount = amount,
-                                        type = type,
-                                        category = "",
-                                        subCategory = null,
-                                        dateTime = timestamp,
-                                        linkedAccountId = selectedAccountId,
-                                        toAccountId = toAccountId,
-                                        description = description,
-                                        linkedBudgetBookId = selectedBudgetBookId
-                                    ),
-                                    giftCardItems = giftCardDataList
-                                )
-                            }
-                            onDismiss()
-                        } else if (!isEditing) {
-                            if (isRepeat) {
-                                viewModel.addRepetitiveTransaction(
-                                    timestamp, amount, type, selectedCategoryName, frequency, interval, 
-                                    selectedAccountId, selectedBudgetBookId, description, endDate, occurrences, 
-                                    dayOfWeek, dayOfMonth, if (type == "TRANSFER") toAccountId else null, 
-                                    reflectionTiming, subCategory = selectedSubCategoryName,
-                                    isCreditCardPayment = if (type == "TRANSFER" && toAccount?.isCreditCard == true) isCreditCardPayment else false
-                                )
-                            } else {
-                                viewModel.addTransaction(
-                                    amount = amount, 
-                                    type = type, 
-                                    category = selectedCategoryName, 
-                                    dateTimeMs = timestamp, 
-                                    accountId = selectedAccountId, 
-                                    budgetBookId = selectedBudgetBookId, 
-                                    description = description, 
-                                    toAccountId = if (type == "TRANSFER") toAccountId else null, 
-                                    subCategory = selectedSubCategoryName,
-                                    linkedGiftCardId = if (linkedGiftCardId != -1L) linkedGiftCardId else null,
-                                    isCreditCardPayment = if (type == "TRANSFER" && toAccount?.isCreditCard == true) isCreditCardPayment else false
-                                )
-                            }
-                        } else {
-                            if (isRepeat) {
-                                if (initialTransaction.repetitiveId != null) {
-                                    // Update existing recurrence
-                                    rep?.let {
-                                        viewModel.updateRepetitiveTransaction(it.copy(
-                                            amount = amount,
-                                            type = type,
-                                            category = if (type == "TRANSFER") "" else selectedCategoryName,
-                                            subCategory = if (type == "TRANSFER") null else selectedSubCategoryName,
-                                            frequency = frequency,
-                                            interval = interval,
-                                            linkedAccountId = selectedAccountId,
-                                            toAccountId = if (type == "TRANSFER") toAccountId else null,
-                                            description = description,
-                                            endDate = endDate,
-                                            occurrences = occurrences,
-                                            dayOfWeek = dayOfWeek,
-                                            dayOfMonth = dayOfMonth,
-                                            reflectionTiming = reflectionTiming,
-                                            linkedBudgetBookId = selectedBudgetBookId,
-                                            isCreditCardPayment = if (type == "TRANSFER" && toAccount?.isCreditCard == true) isCreditCardPayment else false
-                                        ))
+                            TextButton(
+                                onClick = {
+                                    if (activeField == EntryActiveField.AMOUNT) {
+                                        normalizeAmountExpressionIfValid()
                                     }
-                                    // Also update the transaction itself
-                                    viewModel.updateTransaction(initialTransaction.copy(
-                                        amount = amount,
-                                        type = type,
-                                        category = if (type == "TRANSFER") "" else selectedCategoryName,
-                                        subCategory = if (type == "TRANSFER") null else selectedSubCategoryName,
-                                        dateTime = timestamp,
-                                        linkedAccountId = selectedAccountId,
-                                        toAccountId = if (type == "TRANSFER") toAccountId else null,
-                                        description = description,
-                                        linkedBudgetBookId = selectedBudgetBookId,
-                                        isCreditCardPayment = if (type == "TRANSFER" && toAccount?.isCreditCard == true) isCreditCardPayment else false
-                                    ))
-                                } else {
-                                    // Move from non-recurring to recurring
-                                    viewModel.addRepetitiveTransaction(
-                                        timestamp, amount, type, if (type == "TRANSFER") "" else selectedCategoryName,
-                                        frequency, interval, selectedAccountId, selectedBudgetBookId,
-                                        description, endDate, occurrences, dayOfWeek, dayOfMonth,
-                                        if (type == "TRANSFER") toAccountId else null, reflectionTiming,
-                                        linkTransactionId = initialTransaction.id,
-                                        subCategory = selectedSubCategoryName,
-                                        isCreditCardPayment = if (type == "TRANSFER" && toAccount?.isCreditCard == true) isCreditCardPayment else false
+                                    activeField = EntryActiveField.NONE
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                }
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Done", style = MaterialTheme.typography.labelLarge, color = Color(0xFFF3A66B))
+                                    Icon(Icons.Default.ArrowDropDown, null, tint = Color(0xFFF3A66B))
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+
+                        when (activeField) {
+                            EntryActiveField.TITLE -> {
+                                TemplatesAndRecentRow(
+                                    templates = allTemplates,
+                                    recentTransactions = allTransactions,
+                                    accounts = accounts,
+                                    categories = categories,
+                                    onSelectTemplate = { tmpl ->
+                                        description = tmpl.name
+                                        selectedAccountId = tmpl.linkedAccountId
+                                        if (tmpl.type != "TRANSFER") selectedCategoryName = tmpl.category
+                                        type = tmpl.type
+                                        amountExpression = tmpl.amount.toAmountExpressionString()
+                                        justEvaluated = false
+                                        advanceToNextStep(EntryActiveField.TITLE)
+                                    },
+                                    onSelectRecent = { tx ->
+                                        description = tx.description.ifEmpty { tx.category }
+                                        selectedAccountId = tx.linkedAccountId
+                                        if (tx.type != "TRANSFER") selectedCategoryName = tx.category
+                                        type = tx.type
+                                        amountExpression = tx.amount.toAmountExpressionString()
+                                        justEvaluated = false
+                                        advanceToNextStep(EntryActiveField.TITLE)
+                                    }
+                                )
+                            }
+
+                            EntryActiveField.AMOUNT -> {
+                                val hasOperator = hasBinaryOperator(amountExpression)
+                                val showExpressionPanel = hasOperator || justEvaluated
+                                if (showExpressionPanel) {
+                                    val displayExpr = formatExpressionForDisplay(amountExpression)
+                                    val resultText = when {
+                                        isDivideByZero -> "= Cannot divide by 0"
+                                        evaluatedAmount != null -> "= ${formatIndianCurrency(evaluatedAmount)}"
+                                        else -> "= ₹0"
+                                    }
+                                    AmountExpressionPanel(
+                                        expressionDisplay = displayExpr,
+                                        resultText = resultText,
+                                        isError = isDivideByZero
                                     )
                                 }
-                            } else {
-                                viewModel.updateTransaction(initialTransaction.copy(
-                                    amount = amount,
-                                    type = type,
-                                    category = if (type == "TRANSFER") "" else selectedCategoryName,
-                                    subCategory = if (type == "TRANSFER") null else selectedSubCategoryName,
-                                    dateTime = timestamp,
-                                    linkedAccountId = selectedAccountId,
-                                    toAccountId = if (type == "TRANSFER") toAccountId else null,
-                                    description = description,
-                                    repetitiveId = null, // Unlink if repeat turned off
-                                    repetitiveOccurrenceDate = null,
-                                    isGeneratedFromRecurrence = false,
-                                    linkedBudgetBookId = selectedBudgetBookId,
-                                    isCreditCardPayment = if (type == "TRANSFER" && toAccount?.isCreditCard == true) isCreditCardPayment else false
-                                ))
+                                AmountCalculatorKeypad(
+                                    onDigit = { digit ->
+                                        if (justEvaluated) {
+                                            justEvaluated = false
+                                            amountExpression = if (digit == "00") "0" else digit
+                                        } else if (digit == "00") {
+                                            val token = currentNumberToken(amountExpression)
+                                            if (token.isEmpty()) {
+                                                amountExpression = "0"
+                                            } else if (token != "0") {
+                                                amountExpression += "00"
+                                            }
+                                        } else {
+                                            val token = currentNumberToken(amountExpression)
+                                            if (token == "0") {
+                                                if (digit != "0") {
+                                                    amountExpression = amountExpression.dropLast(1) + digit
+                                                }
+                                            } else {
+                                                amountExpression += digit
+                                            }
+                                        }
+                                    },
+                                    onDecimal = {
+                                        if (justEvaluated) {
+                                            justEvaluated = false
+                                            amountExpression = "0."
+                                        } else {
+                                            val token = currentNumberToken(amountExpression)
+                                            if (!token.contains(".")) {
+                                                if (token.isEmpty()) {
+                                                    amountExpression += "0."
+                                                } else {
+                                                    amountExpression += "."
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onOperator = { op ->
+                                        val ops = setOf('+', '−', '×', '÷', '-', '*', '/')
+                                        if (justEvaluated) {
+                                            justEvaluated = false
+                                            if (amountExpression.isNotEmpty()) {
+                                                amountExpression += op
+                                            } else {
+                                                amountExpression = "0$op"
+                                            }
+                                        } else if (amountExpression.isNotEmpty()) {
+                                            if (amountExpression.endsWith(".")) {
+                                                amountExpression = amountExpression.dropLast(1)
+                                            }
+                                            if (amountExpression.isNotEmpty()) {
+                                                if (amountExpression.last() in ops) {
+                                                    amountExpression = amountExpression.dropLast(1) + op
+                                                } else {
+                                                    amountExpression += op
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onBackspace = {
+                                        justEvaluated = false
+                                        if (amountExpression.length > 1) {
+                                            amountExpression = amountExpression.dropLast(1)
+                                        } else {
+                                            amountExpression = "0"
+                                        }
+                                    },
+                                    onClear = {
+                                        justEvaluated = false
+                                        amountExpression = "0"
+                                    },
+                                    onEquals = {
+                                        val res = evaluateAmountExpression(amountExpression)
+                                        if (res is AmountEvalResult.Valid) {
+                                            amountExpression = res.value.toPlainExpressionString()
+                                            justEvaluated = true
+                                        }
+                                    }
+                                )
                             }
+
+                            EntryActiveField.ACCOUNT -> {
+                                GroupedAccountSelectorContent(
+                                    accounts = accounts,
+                                    accountBalances = accountBalances,
+                                    currencySim = currencySim,
+                                    selectedAccountId = selectedAccountId,
+                                    onAccountSelect = { acc ->
+                                        selectedAccountId = acc.id
+                                        advanceToNextStep(EntryActiveField.ACCOUNT)
+                                    }
+                                )
+                            }
+
+                            EntryActiveField.TO_ACCOUNT -> {
+                                GroupedAccountSelectorContent(
+                                    accounts = accounts,
+                                    accountBalances = accountBalances,
+                                    currencySim = currencySim,
+                                    selectedAccountId = toAccountId,
+                                    onAccountSelect = { acc ->
+                                        toAccountId = acc.id
+                                        advanceToNextStep(EntryActiveField.TO_ACCOUNT)
+                                    }
+                                )
+                            }
+
+                            EntryActiveField.CATEGORY -> {
+                                CategoryGridSelectorContent(
+                                    categories = categories,
+                                    type = type,
+                                    selectedCategoryName = selectedCategoryName,
+                                    selectedSubCategoryName = selectedSubCategoryName,
+                                    onSelectCategory = { parent, sub ->
+                                        selectedCategoryName = parent
+                                        selectedSubCategoryName = sub
+                                        advanceToNextStep(EntryActiveField.CATEGORY)
+                                    },
+                                    onAddNewCategory = { parentId ->
+                                        addCategoryParentId = parentId
+                                        showAddCategorySheet = true
+                                    }
+                                )
+                            }
+
+                            EntryActiveField.DATE -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            timestamp = System.currentTimeMillis()
+                                            advanceToNextStep(EntryActiveField.DATE)
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                                    ) {
+                                        Text("Today", color = MaterialTheme.colorScheme.onSurface)
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+                                            timestamp = cal.timeInMillis
+                                            advanceToNextStep(EntryActiveField.DATE)
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                                    ) {
+                                        Text("Yesterday", color = MaterialTheme.colorScheme.onSurface)
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            showDatePickerDialog = true
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF3A66B))
+                                    ) {
+                                        Text("Pick Date", color = Color.Black)
+                                    }
+                                }
+                            }
+
+                            EntryActiveField.BUDGET_BOOK -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    activeBudgetBooks.forEach { book ->
+                                        val isSelected = book.id == selectedBudgetBookId
+                                        FilterChip(
+                                            selected = isSelected,
+                                            onClick = {
+                                                selectedBudgetBookId = book.id
+                                                advanceToNextStep(EntryActiveField.BUDGET_BOOK)
+                                            },
+                                            label = { Text(book.name) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = Color(0xFFF3A66B),
+                                                selectedLabelColor = Color.Black
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            EntryActiveField.RECURRING_FREQUENCY -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf("DAILY", "WEEKLY", "MONTHLY", "YEARLY").forEach { freq ->
+                                        FilterChip(
+                                            selected = frequency == freq,
+                                            onClick = {
+                                                frequency = freq
+                                                advanceToNextStep(EntryActiveField.RECURRING_FREQUENCY)
+                                            },
+                                            label = { Text(freq.lowercase().capitalize(Locale.US)) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = Color(0xFFF3A66B),
+                                                selectedLabelColor = Color.Black
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            EntryActiveField.RECURRING_INTERVAL -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf(1, 2, 3, 6, 12).forEach { num ->
+                                        FilterChip(
+                                            selected = interval == num,
+                                            onClick = {
+                                                interval = num
+                                                advanceToNextStep(EntryActiveField.RECURRING_INTERVAL)
+                                            },
+                                            label = { Text(num.toString()) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = Color(0xFFF3A66B),
+                                                selectedLabelColor = Color.Black
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            EntryActiveField.RECURRING_DAY_OF_MONTH -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    (1..31).forEach { day ->
+                                        FilterChip(
+                                            selected = dayOfMonth == day,
+                                            onClick = {
+                                                dayOfMonth = day
+                                                advanceToNextStep(EntryActiveField.RECURRING_DAY_OF_MONTH)
+                                            },
+                                            label = { Text(day.toString()) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = Color(0xFFF3A66B),
+                                                selectedLabelColor = Color.Black
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            EntryActiveField.RECURRING_UNTIL -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = endDate == null,
+                                        onClick = {
+                                            endDate = null
+                                            advanceToNextStep(EntryActiveField.RECURRING_UNTIL)
+                                        },
+                                        label = { Text("No end") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFFF3A66B),
+                                            selectedLabelColor = Color.Black
+                                        )
+                                    )
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            val cal = Calendar.getInstance().apply { add(Calendar.MONTH, 1) }
+                                            endDate = cal.timeInMillis
+                                            advanceToNextStep(EntryActiveField.RECURRING_UNTIL)
+                                        },
+                                        label = { Text("1 Month") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFFF3A66B),
+                                            selectedLabelColor = Color.Black
+                                        )
+                                    )
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            val cal = Calendar.getInstance().apply { add(Calendar.MONTH, 3) }
+                                            endDate = cal.timeInMillis
+                                            advanceToNextStep(EntryActiveField.RECURRING_UNTIL)
+                                        },
+                                        label = { Text("3 Months") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFFF3A66B),
+                                            selectedLabelColor = Color.Black
+                                        )
+                                    )
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            val cal = Calendar.getInstance().apply { add(Calendar.MONTH, 6) }
+                                            endDate = cal.timeInMillis
+                                            advanceToNextStep(EntryActiveField.RECURRING_UNTIL)
+                                        },
+                                        label = { Text("6 Months") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFFF3A66B),
+                                            selectedLabelColor = Color.Black
+                                        )
+                                    )
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            val cal = Calendar.getInstance().apply { add(Calendar.YEAR, 1) }
+                                            endDate = cal.timeInMillis
+                                            advanceToNextStep(EntryActiveField.RECURRING_UNTIL)
+                                        },
+                                        label = { Text("1 Year") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFFF3A66B),
+                                            selectedLabelColor = Color.Black
+                                        )
+                                    )
+                                    FilterChip(
+                                        selected = endDate != null,
+                                        onClick = {
+                                            showDatePickerDialog = true
+                                        },
+                                        label = { Text("Pick Date") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFFF3A66B),
+                                            selectedLabelColor = Color.Black
+                                        )
+                                    )
+                                }
+                            }
+
+                            EntryActiveField.RECURRING_OCCURRENCES -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = occurrences == null,
+                                        onClick = {
+                                            occurrences = null
+                                            advanceToNextStep(EntryActiveField.RECURRING_OCCURRENCES)
+                                        },
+                                        label = { Text("Optional") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFFF3A66B),
+                                            selectedLabelColor = Color.Black
+                                        )
+                                    )
+                                    listOf(3, 6, 12, 24).forEach { count ->
+                                        FilterChip(
+                                            selected = occurrences == count,
+                                            onClick = {
+                                                occurrences = count
+                                                advanceToNextStep(EntryActiveField.RECURRING_OCCURRENCES)
+                                            },
+                                            label = { Text("$count times") },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = Color(0xFFF3A66B),
+                                                selectedLabelColor = Color.Black
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            else -> {}
+                        }
+                    }
+                }
+            }
+
+            EntryBottomActionBar(
+                showNext = activeField != EntryActiveField.NONE &&
+                        (activeField == EntryActiveField.AMOUNT || getFirstEmptyRequiredField() != EntryActiveField.NONE),
+                isSaveEnabled = isEntryValid,
+                onNextClick = { advanceToNextStep(activeField) },
+                onSaveClick = {
+                    val finalAmount = (amountEvalResult as? AmountEvalResult.Valid)?.value?.toDouble() ?: 0.0
+                    if (isAmountValid && finalAmount > 0) {
+                        val txCategory = if (type == "TRANSFER") "Transfer" else selectedCategoryName
+                        val txSubCategory = if (type == "TRANSFER") null else selectedSubCategoryName
+                        val txToAccountId = if (type == "TRANSFER") toAccountId else null
+                        val ccPayment = if (type == "TRANSFER" && toAccount?.isCreditCard == true) {
+                            isCreditCardPayment
+                        } else {
+                            false
+                        }
+
+                        val originalTx = initialTransaction
+                        val existingRep = rep
+
+                        if (isEditing && originalTx != null) {
+                            val editedTx = originalTx.copy(
+                                amount = finalAmount,
+                                type = type,
+                                category = txCategory,
+                                subCategory = txSubCategory,
+                                dateTime = timestamp,
+                                linkedAccountId = selectedAccountId,
+                                toAccountId = txToAccountId,
+                                description = description,
+                                linkedBudgetBookId = selectedBudgetBookId,
+                                isCreditCardPayment = ccPayment,
+                                note = note.ifBlank { null }
+                            )
+
+                            when {
+                                existingRep != null && isRepeat -> {
+                                    val updatedRep = existingRep.copy(
+                                        amount = finalAmount,
+                                        type = type,
+                                        category = if (type == "TRANSFER") "" else selectedCategoryName,
+                                        subCategory = txSubCategory,
+                                        frequency = frequency,
+                                        interval = interval,
+                                        linkedAccountId = selectedAccountId,
+                                        toAccountId = txToAccountId,
+                                        linkedBudgetBookId = selectedBudgetBookId,
+                                        description = description,
+                                        endDate = endDate,
+                                        occurrences = occurrences,
+                                        dayOfWeek = dayOfWeek,
+                                        dayOfMonth = dayOfMonth,
+                                        reflectionTiming = reflectionTiming,
+                                        linkedGiftCardId = if (linkedGiftCardId != -1L) linkedGiftCardId else null,
+                                        isCreditCardPayment = ccPayment
+                                    )
+                                    viewModel.updateRecurringTransactionFromOccurrence(
+                                        updatedTransaction = editedTx,
+                                        updatedTemplate = updatedRep,
+                                        deleteTemplate = false
+                                    )
+                                }
+
+                                existingRep != null && !isRepeat -> {
+                                    // Turning off recurrence for this occurrence:
+                                    // keep other existing copies, detach this one, stop future generation.
+                                    viewModel.updateRecurringTransactionFromOccurrence(
+                                        updatedTransaction = editedTx.copy(
+                                            repetitiveId = null,
+                                            repetitiveOccurrenceDate = null,
+                                            isGeneratedFromRecurrence = false
+                                        ),
+                                        updatedTemplate = existingRep,
+                                        deleteTemplate = true
+                                    )
+                                }
+
+                                isRepeat -> {
+                                    // Converting an existing normal transaction into the first occurrence
+                                    // of a recurring series. Do not backfill past occurrences.
+                                    val template = RepetitiveTransaction(
+                                        startDate = timestamp,
+                                        amount = finalAmount,
+                                        type = type,
+                                        category = if (type == "TRANSFER") "" else selectedCategoryName,
+                                        subCategory = txSubCategory,
+                                        frequency = frequency,
+                                        interval = interval,
+                                        linkedAccountId = selectedAccountId,
+                                        toAccountId = txToAccountId,
+                                        linkedBudgetBookId = selectedBudgetBookId,
+                                        description = description,
+                                        endDate = endDate,
+                                        occurrences = occurrences,
+                                        dayOfWeek = dayOfWeek,
+                                        dayOfMonth = dayOfMonth,
+                                        reflectionTiming = reflectionTiming,
+                                        linkedGiftCardId = if (linkedGiftCardId != -1L) linkedGiftCardId else null,
+                                        isCreditCardPayment = ccPayment
+                                    )
+                                    viewModel.createRecurringFromExistingTransaction(
+                                        transaction = editedTx,
+                                        template = template
+                                    )
+                                }
+
+                                else -> {
+                                    viewModel.updateTransaction(editedTx)
+                                }
+                            }
+                        } else if (isRepeat) {
+                            viewModel.addRepetitiveTransaction(
+                                startDateMs = timestamp,
+                                amount = finalAmount,
+                                type = type,
+                                category = if (type == "TRANSFER") "" else selectedCategoryName,
+                                frequency = frequency,
+                                interval = interval,
+                                accountId = selectedAccountId,
+                                budgetBookId = selectedBudgetBookId,
+                                description = description,
+                                endDate = endDate,
+                                occurrences = occurrences,
+                                dayOfWeek = dayOfWeek,
+                                dayOfMonth = dayOfMonth,
+                                toAccountId = txToAccountId,
+                                reflectionTiming = reflectionTiming,
+                                subCategory = txSubCategory,
+                                linkedGiftCardId = if (linkedGiftCardId != -1L) linkedGiftCardId else null,
+                                isCreditCardPayment = ccPayment
+                            )
+                        } else {
+                            viewModel.addTransaction(
+                                amount = finalAmount,
+                                type = type,
+                                category = txCategory,
+                                dateTimeMs = timestamp,
+                                accountId = selectedAccountId,
+                                budgetBookId = selectedBudgetBookId,
+                                description = description,
+                                toAccountId = txToAccountId,
+                                subCategory = txSubCategory,
+                                linkedGiftCardId = if (linkedGiftCardId != -1L) linkedGiftCardId else null,
+                                isCreditCardPayment = ccPayment,
+                                note = note.ifBlank { null }
+                            )
                         }
                         onDismiss()
                     }
@@ -1212,118 +1844,34 @@ fun TransactionEntryScreen(
         }
     }
 
-    // scope moved to top
-
-    if (showCalculator) {
-        CalculatorSheet(
-            initialValue = amountStr,
-            onResult = {
-                amountStr = it
-                showCalculator = false
-            },
-            onDismiss = { showCalculator = false }
-        )
-    }
-
-    if (showAccountSelector) {
-        AccountSelectorSheet(
-            accounts = accounts,
-            viewModel = viewModel,
-            currencySim = currencySim,
-            selectedAccountId = selectedAccountId,
-            onSelect = { 
-                selectedAccountId = it.id
-                showAccountSelector = false
-                if (type != "TRANSFER" && selectedCategoryName.isEmpty()) {
-                    showCategorySelector = true
-                } else if (type == "TRANSFER" && toAccountId == -1L) {
-                    showToAccountSelector = true
-                } else if (description.isEmpty()) {
-                    scope.launch {
-                        kotlinx.coroutines.delay(100.milliseconds)
-                        descriptionFocusRequester.requestFocus()
-                    }
-                }
-            },
-            onDismiss = { showAccountSelector = false }
-        )
-    }
-
-    if (showBudgetBookSelector) {
-        BudgetBookSelectorSheet(
-            budgetBooks = activeBudgetBooks,
-            currencySim = currencySim,
-            onSelect = { 
-                selectedBudgetBookId = it.id
-                showBudgetBookSelector = false
-            },
-            onDismiss = { showBudgetBookSelector = false }
-        )
-    }
-
-    if (showToAccountSelector) {
-        AccountSelectorSheet(
-            accounts = accounts,
-            viewModel = viewModel,
-            currencySim = currencySim,
-            selectedAccountId = toAccountId,
-            onSelect = { 
-                toAccountId = it.id
-                showToAccountSelector = false
-                if (description.isEmpty() && it.type != "GIFT_CARD") {
-                    scope.launch {
-                        kotlinx.coroutines.delay(100.milliseconds)
-                        descriptionFocusRequester.requestFocus()
-                    }
-                }
-            },
-            onDismiss = { showToAccountSelector = false }
-        )
-    }
-
-    if (showCategorySelector) {
-        CategorySelectorSheet(
-            viewModel = viewModel,
-            type = type,
-            initialParentName = selectedCategoryName,
-            initialSubCategoryName = selectedSubCategoryName,
-            onSelect = { parent, sub -> 
-                selectedCategoryName = parent
-                selectedSubCategoryName = sub
-                showCategorySelector = false
-                if (description.isEmpty()) {
-                    scope.launch {
-                        kotlinx.coroutines.delay(100.milliseconds)
-                        descriptionFocusRequester.requestFocus()
-                    }
-                }
-            },
-            onDismiss = { showCategorySelector = false }
-        )
-    }
-
-    if (showDatePicker) {
+    if (showDatePickerDialog) {
         ComposeDatePickerDialog(
-            onDismissRequest = { showDatePicker = false },
+            onDismissRequest = { showDatePickerDialog = false },
             confirmButton = {
                 TextButton(onClick = {
                     datePickerState.selectedDateMillis?.let { dateMillis ->
-                        val cal = Calendar.getInstance().apply { timeInMillis = dateMillis }
-                        val timeCal = Calendar.getInstance().apply { timeInMillis = timestamp }
-                        cal.set(Calendar.HOUR_OF_DAY, timeCal.get(Calendar.HOUR_OF_DAY))
-                        cal.set(Calendar.MINUTE, timeCal.get(Calendar.MINUTE))
-                        
-                        TimePickerDialog(context, { _, hh, mm ->
-                            cal.set(Calendar.HOUR_OF_DAY, hh)
-                            cal.set(Calendar.MINUTE, mm)
-                            timestamp = cal.timeInMillis
-                        }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), false).show()
+                        if (activeField == EntryActiveField.RECURRING_UNTIL) {
+                            endDate = dateMillis
+                            advanceToNextStep(EntryActiveField.RECURRING_UNTIL)
+                        } else {
+                            val cal = Calendar.getInstance().apply { timeInMillis = dateMillis }
+                            val timeCal = Calendar.getInstance().apply { timeInMillis = timestamp }
+                            cal.set(Calendar.HOUR_OF_DAY, timeCal.get(Calendar.HOUR_OF_DAY))
+                            cal.set(Calendar.MINUTE, timeCal.get(Calendar.MINUTE))
+
+                            TimePickerDialog(context, { _, hh, mm ->
+                                cal.set(Calendar.HOUR_OF_DAY, hh)
+                                cal.set(Calendar.MINUTE, mm)
+                                timestamp = cal.timeInMillis
+                                advanceToNextStep(EntryActiveField.DATE)
+                            }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), false).show()
+                        }
                     }
-                    showDatePicker = false
+                    showDatePickerDialog = false
                 }) { Text("OK") }
             },
             dismissButton = {
-                TextButton(onClick = { showDatePicker = false }) { Text("Cancel") }
+                TextButton(onClick = { showDatePickerDialog = false }) { Text("Cancel") }
             }
         ) {
             DatePicker(state = datePickerState)
@@ -1355,44 +1903,6 @@ fun TransactionEntryScreen(
         )
     }
 
-    if (showTemplatesSheet) {
-        QuickTemplatesBottomSheet(
-            templates = allTemplates,
-            currencySim = currencySim,
-            categories = categories,
-            accounts = accounts,
-            logInstantly = appSettings.logTemplatesInstantly,
-            onLogInstantlyChange = { viewModel.updateLogTemplatesInstantly(it) },
-            onDismiss = { showTemplatesSheet = false },
-            onTemplateSelected = { template ->
-                showTemplatesSheet = false
-                if (appSettings.logTemplatesInstantly) {
-                    viewModel.logTransactionFromTemplate(template)
-                    onDismiss()
-                } else {
-                    val prefill = viewModel.getPrefillFromTemplate(template)
-                    amountStr = if (prefill.amount % 1.0 == 0.0) prefill.amount.toInt().toString() else prefill.amount.toString()
-                    type = prefill.type
-                    selectedCategoryName = prefill.category
-                    selectedSubCategoryName = prefill.subCategory
-                    selectedAccountId = prefill.linkedAccountId
-                    toAccountId = prefill.toAccountId ?: -1L
-                    selectedBudgetBookId = prefill.linkedBudgetBookId
-                    description = prefill.description
-                }
-            },
-            onNewTemplate = {
-                showTemplatesSheet = false
-                showSaveTemplateSheet = true
-            },
-            onManageTemplates = {
-                // Not easily reachable from here since we are in a fullscreen dialog
-                // but we can close this entry and navigate if we had a navigation callback
-                showTemplatesSheet = false
-            }
-        )
-    }
-
     if (showSaveTemplateSheet) {
         SaveTemplateBottomSheet(
             viewModel = viewModel,
@@ -1420,7 +1930,7 @@ fun TransactionEntryScreen(
             currencySim = currencySim,
             initialTemplate = TransactionTemplate(
                 name = description,
-                amount = amountStr.toDoubleOrNull() ?: 0.0,
+                amount = (amountEvalResult as? AmountEvalResult.Valid)?.value?.toDouble() ?: 0.0,
                 type = type,
                 category = selectedCategoryName,
                 subCategory = selectedSubCategoryName,
@@ -1431,55 +1941,90 @@ fun TransactionEntryScreen(
             )
         )
     }
-}
 
-@Composable
-fun TransactionEntryActionBar(
-    modifier: Modifier = Modifier,
-    onTemplateClick: () -> Unit,
-    onSaveClick: () -> Unit
-) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Dimens.SpacingLarge)
-                .padding(vertical = Dimens.SpacingSmall),
-            horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Surface(
-                onClick = onTemplateClick,
-                modifier = Modifier.size(56.dp),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.Style,
-                        contentDescription = "Quick Templates",
-                        tint = MaterialTheme.colorScheme.onSurface
-                    )
+    if (showLoadTemplatesSheet) {
+        QuickTemplatesBottomSheet(
+            templates = allTemplates,
+            currencySim = currencySim,
+            categories = categories,
+            accounts = accounts,
+            logInstantly = appSettings.logTemplatesInstantly,
+            onLogInstantlyChange = { viewModel.updateLogTemplatesInstantly(it) },
+            onDismiss = { showLoadTemplatesSheet = false },
+            onTemplateSelected = { template ->
+                showLoadTemplatesSheet = false
+                if (appSettings.logTemplatesInstantly) {
+                    viewModel.logTransactionFromTemplate(template)
+                    onDismiss()
+                } else {
+                    val prefill = viewModel.getPrefillFromTemplate(template)
+                    amountExpression = prefill.amount.toAmountExpressionString()
+                    justEvaluated = false
+                    type = prefill.type
+                    selectedCategoryName = prefill.category
+                    selectedSubCategoryName = prefill.subCategory
+                    selectedAccountId = prefill.linkedAccountId
+                    toAccountId = prefill.toAccountId ?: -1L
+                    selectedBudgetBookId = prefill.linkedBudgetBookId
+                    description = prefill.description
+                    activeField = EntryActiveField.AMOUNT
                 }
+            },
+            onNewTemplate = {
+                showLoadTemplatesSheet = false
+                showSaveTemplateSheet = true
+            },
+            onManageTemplates = {
+                showLoadTemplatesSheet = false
             }
+        )
+    }
 
-            Button(
-                onClick = onSaveClick,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(56.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF3A66B))
-            ) {
-                Text(
-                    text = "Save",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color.Black
-                )
-            }
-        }
+    // Add New Category Sheet
+    if (showAddCategorySheet) {
+        AddEditCategoryBottomSheet(
+            onDismiss = {
+                showAddCategorySheet = false
+                addCategoryParentId = null
+            },
+            onConfirm = { name, catType, color, parentId, iconName ->
+                if (isSavingCategory) return@AddEditCategoryBottomSheet
+
+                val trimmed = name.trim()
+                val reserved = setOf("Adjustment", "Transfer")
+                if (trimmed.isEmpty() || reserved.any { it.equals(trimmed, ignoreCase = true) }) {
+                    return@AddEditCategoryBottomSheet
+                }
+                val duplicate = categories.any { c ->
+                    c.type == catType &&
+                            c.parentId == parentId &&
+                            c.name.equals(trimmed, ignoreCase = true)
+                }
+                if (duplicate) return@AddEditCategoryBottomSheet
+
+                isSavingCategory = true
+                viewModel.addCategory(
+                    name = trimmed,
+                    type = catType,
+                    color = color,
+                    parentId = parentId,
+                    iconName = iconName
+                ) {
+                    isSavingCategory = false
+                }
+
+                val parentCat = parentId?.let { id -> categories.find { it.id == id } }
+                selectedCategoryName = parentCat?.name ?: trimmed
+                selectedSubCategoryName = if (parentId != null) trimmed else null
+
+                showAddCategorySheet = false
+                addCategoryParentId = null
+                advanceToNextStep(EntryActiveField.CATEGORY)
+            },
+            categories = categories,
+            initialType = type,
+            initialParentId = addCategoryParentId,
+            lockType = true
+        )
     }
 }

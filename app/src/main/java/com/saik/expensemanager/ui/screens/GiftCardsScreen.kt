@@ -115,12 +115,20 @@ fun GiftCardsScreen(
                 Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
             }
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.navigationBarsPadding().padding(bottom = Dimens.FloatingFabClearance)
+            )
+        },
         floatingActionButton = {
-            FloatingActionButton(onClick = { 
-                giftCardToEdit = null
-                showAddDialog = true 
-            }) {
+            FloatingActionButton(
+                onClick = { 
+                    giftCardToEdit = null
+                    showAddDialog = true 
+                },
+                modifier = Modifier.navigationBarsPadding().padding(bottom = Dimens.FloatingFabClearance)
+            ) {
                 Icon(Icons.Default.Add, contentDescription = "Add Gift Card")
             }
         }
@@ -222,6 +230,7 @@ fun GiftCardsScreen(
                             }
                         )
                     }
+                    item { BottomFloatingNavSpacer(extraHeight = 72.dp) }
                 }
             }
         }

@@ -69,4 +69,61 @@ object CurrencyUtils {
         }
         return formatter.format(amount)
     }
+
+    /**
+     * Formats an amount omitting trailing ".00" for whole numbers while keeping
+     * two decimal places when fractional (e.g. ₹1,33,283 vs ₹22,595.61).
+     */
+    fun formatAmountSmart(amount: Double, currencySymbol: String, includeSymbol: Boolean = true): String {
+        val cleanAmount = if (kotlin.math.abs(amount) < 0.005) 0.0 else amount
+        val isNegative = cleanAmount < 0
+        val absAmount = kotlin.math.abs(cleanAmount)
+        val isWhole = kotlin.math.abs(absAmount - kotlin.math.round(absAmount)) < 0.005
+        val formattedNumber = if (currencySymbol == "₹") {
+            formatNumberSmart(absAmount, Locale.forLanguageTag("en-IN"), isWhole)
+        } else {
+            formatNumberSmart(absAmount, Locale.US, isWhole)
+        }
+
+        return if (includeSymbol) {
+            if (isNegative) "-$currencySymbol$formattedNumber" else "$currencySymbol$formattedNumber"
+        } else {
+            if (isNegative) "-$formattedNumber" else formattedNumber
+        }
+    }
+
+    /**
+     * Formats an amount with sign and currency symbol, omitting ".00" on whole values.
+     */
+    fun formatAmountWithSignSmart(amount: Double, currencySymbol: String, type: String? = null): String {
+        val cleanAmount = if (kotlin.math.abs(amount) < 0.005) 0.0 else amount
+        val absAmount = kotlin.math.abs(cleanAmount)
+        val sign = when {
+            type == "INCOME" -> "+"
+            type == "EXPENSE" -> "-"
+            type == "TRANSFER" -> ""
+            cleanAmount > 0 -> "+"
+            cleanAmount < 0 -> "-"
+            else -> ""
+        }
+        return "$sign${formatAmountSmart(absAmount, currencySymbol)}"
+    }
+
+    private fun formatNumberSmart(amount: Double, locale: Locale, isWhole: Boolean): String {
+        return try {
+            val formatter = NumberFormat.getNumberInstance(locale)
+            if (formatter is DecimalFormat) {
+                formatter.minimumFractionDigits = if (isWhole) 0 else 2
+                formatter.maximumFractionDigits = if (isWhole) 0 else 2
+            }
+            formatter.format(amount)
+        } catch (_: Exception) {
+            val fallback = NumberFormat.getNumberInstance(Locale.US)
+            if (fallback is DecimalFormat) {
+                fallback.minimumFractionDigits = if (isWhole) 0 else 2
+                fallback.maximumFractionDigits = if (isWhole) 0 else 2
+            }
+            fallback.format(amount)
+        }
+    }
 }

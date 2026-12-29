@@ -4,11 +4,15 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.*
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -17,17 +21,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.saik.expensemanager.data.model.Account
 import com.saik.expensemanager.data.model.AppSettings
@@ -38,20 +34,23 @@ import com.saik.expensemanager.ui.viewmodel.MainViewModel
 import com.saik.expensemanager.util.CurrencyUtils
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     viewModel: MainViewModel,
-    onNavigateToAccounts: (Long?, Boolean) -> Unit = { _, _ -> },
+    onNavigateToAccounts: (Long?) -> Unit = {},
     onNavigateToGiftCards: () -> Unit = {},
     onNavigateToStats: (String) -> Unit = {},
+    onNavigateToTransactions: () -> Unit = {},
     onAddTransaction: (Transaction?) -> Unit = {},
     onManageTemplates: () -> Unit = {},
     onEditTransaction: (Transaction) -> Unit = {}
 ) {
     val budgetBooks by viewModel.activeBudgetBooks.collectAsStateWithLifecycle()
     val activeBook by viewModel.activeBudgetBook.collectAsStateWithLifecycle()
+    val selectedCal by viewModel.transactionsCalendar.collectAsStateWithLifecycle()
     val transactions by viewModel.homeFilteredTransactions.collectAsStateWithLifecycle()
     val currentMonthSummary by viewModel.currentMonthSummary.collectAsStateWithLifecycle()
     val totalAmountOwed by viewModel.totalAmountOwed.collectAsStateWithLifecycle()
@@ -61,375 +60,521 @@ fun HomeScreen(
     val giftCards by viewModel.allGiftCards.collectAsStateWithLifecycle()
     val accountBalances by viewModel.accountBalances.collectAsStateWithLifecycle()
     val allTemplates by viewModel.allTemplates.collectAsStateWithLifecycle()
+    val pendingCardAlerts by viewModel.pendingCardAlerts.collectAsStateWithLifecycle()
 
     var showTemplatesSheet by rememberSaveable { mutableStateOf(false) }
     var showSaveTemplateSheet by rememberSaveable { mutableStateOf(false) }
 
-    val currencySim = activeBook?.currencyCode ?: appSettings.currencyCode
+    // Collapsible sections survive rotation and tab switches via rememberSaveable
+    var isThresholdAlertsExpanded by rememberSaveable { mutableStateOf(false) }
+    var isAccountsHomeExpanded by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        viewModel.resetTransactionsCalendar()
+    val currencySim = activeBook?.currencyCode ?: appSettings.currencyCode
+    val periodLabel = remember(selectedCal) {
+        SimpleDateFormat("MMMM yyyy", Locale.US).format(selectedCal.time)
     }
 
-    Scaffold(
-        topBar = {
+    val availableGiftCards = remember(giftCards) {
+        val now = System.currentTimeMillis()
+        giftCards.filter {
+            !it.isUsed && (it.purchaseDate + it.validityDays * 24L * 60 * 60 * 1000) > now
+        }
+    }
+    val availableGiftCardValue = remember(availableGiftCards) {
+        availableGiftCards.sumOf { it.amount }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Fixed header: period stepper + budget book chips
             Column(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surface)
                     .statusBarsPadding()
+                    .padding(bottom = Dimens.SpacingSmall),
+                verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = Dimens.SpacingLarge, vertical = Dimens.SpacingSmall),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    BudgetBookSelector(
-                        activeBook = activeBook,
-                        budgetBooks = budgetBooks,
-                        onBookSelected = { viewModel.selectBudgetBook(it) }
-                    )
-                    
-                    Text(
-                        text = SimpleDateFormat("MMMM yyyy", Locale.US).format(Date()),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-            }
-        },
-        contentWindowInsets = WindowInsets(0.dp),
-        floatingActionButton = {
-            if (activeBook != null) {
-                StaticTransactionFabs(
-                    onNewTransaction = { onAddTransaction(null) },
-                    onFromTemplate = { showTemplatesSheet = true }
+                PeriodStepper(
+                    periodLabel = periodLabel,
+                    onPrevClick = { viewModel.selectTransactionsOffset(-1) },
+                    onNextClick = { viewModel.selectTransactionsOffset(1) }
+                )
+
+                BudgetBookChipRow(
+                    budgetBooks = budgetBooks,
+                    activeBookId = activeBook?.id,
+                    onBookSelected = { viewModel.selectBudgetBook(it) }
                 )
             }
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .padding(innerPadding)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = Dimens.SpacingLarge),
-            verticalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)
-        ) {
-            PrimaryCard(modifier = Modifier.animateContentSize()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(Dimens.SpacingLarge),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        text = "Net Balance this Period",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-                    val netVal = currentMonthSummary.netBalance
-                    Text(
-                        text = CurrencyUtils.formatAmountWithSign(netVal, currencySim),
-                        style = MaterialTheme.typography.headlineLarge.copy(
-                            fontWeight = FontWeight.ExtraBold,
-                            color = if (netVal >= 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                        )
-                    )
-                    Spacer(modifier = Modifier.height(Dimens.SpacingLarge))
 
+            // Vertically scrolling body (draws behind floating bottom pill nav)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = Dimens.SpacingLarge),
+                verticalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)
+            ) {
+                // Budget Card (spent, limit, % used, over/left, overflow bar, daily pacing)
+                HomeBudgetCard(
+                    spent = currentMonthSummary.totalExpense,
+                    monthlyLimit = activeBook?.monthlyLimit,
+                    selectedCal = selectedCal,
+                    currencySim = currencySim,
+                    onClick = { onNavigateToStats("EXPENSE") }
+                )
+
+                // Summary tiles: I owe & Gift Cards
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium)
+                ) {
+                    SecondaryCard(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onNavigateToAccounts(null) }
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "I owe",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = CurrencyUtils.formatAmountSmart(totalAmountOwed, currencySim),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    SecondaryCard(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onNavigateToGiftCards() }
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Gift Cards (${availableGiftCards.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "Open gift cards",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Text(
+                                text = CurrencyUtils.formatAmountSmart(availableGiftCardValue, currencySim),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // Collapsible Threshold Alerts
+                ThresholdAlertCarousel(
+                    pendingCards = pendingCardAlerts,
+                    isExpanded = isThresholdAlertsExpanded,
+                    onToggleExpand = { isThresholdAlertsExpanded = !isThresholdAlertsExpanded },
+                    currencySim = currencySim,
+                    onCardClick = { cardId -> onNavigateToAccounts(cardId) },
+                    onSeeAllClick = { onNavigateToAccounts(null) }
+                )
+
+                // Collapsible Accounts
+                AccountsHomeModule(
+                    accounts = accounts,
+                    accountBalances = accountBalances,
+                    appSettings = appSettings,
+                    isExpanded = isAccountsHomeExpanded,
+                    onToggleExpand = { isAccountsHomeExpanded = !isAccountsHomeExpanded },
+                    currencySim = currencySim,
+                    onAccountClick = { accountId -> onNavigateToAccounts(accountId) },
+                    onSeeAllClick = { onNavigateToAccounts(null) },
+                    onSaveCategories = { newCategories ->
+                        viewModel.updateHomeAccountCategories(newCategories)
+                    }
+                )
+
+                // Recent transactions for selected budget
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        QuickStatusItem(Icons.Default.ArrowCircleUp, "Income", currentMonthSummary.totalIncome, Color(0xFF2E7D32), currencySim, onClick = { onNavigateToStats("INCOME") })
-                        VerticalDivider(color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.2f), modifier = Modifier.height(40.dp))
-                        QuickStatusItem(Icons.Default.ArrowCircleDown, "Expenses", currentMonthSummary.totalExpense, MaterialTheme.colorScheme.error, currencySim, onClick = { onNavigateToStats("EXPENSE") })
-                    }
-
-                    activeBook?.let { book ->
-                        val expenses = currentMonthSummary.totalExpense
-                        val budget = book.monthlyLimit
-                        Spacer(Modifier.height(Dimens.SpacingLarge))
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                        Spacer(Modifier.height(Dimens.SpacingMedium))
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.Start,
-                            verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
+                        Text(
+                            text = "Recent",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        TextButton(
+                            onClick = onNavigateToTransactions,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Budget (${book.name})",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (budget != null && budget > 0) {
-                                    val percentageUsed = expenses / budget
-                                    val colorUsed = if (expenses > budget) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                                    Badge(containerColor = colorUsed.copy(alpha = 0.12f), contentColor = colorUsed) {
-                                        Text(String.format(Locale.US, "%.1f%%", percentageUsed * 100),
-                                            style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                            }
-                            if (budget != null && budget > 0) {
-                                val percentageUsed = expenses / budget
-                                val colorUsed = if (expenses > budget) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                                LinearProgressIndicator(
-                                    progress = { minOf(percentageUsed.toFloat(), 1.0f) },
-                                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                                    color = colorUsed,
-                                    trackColor = MaterialTheme.colorScheme.outlineVariant
-                                )
-                                Text(
-                                    text = "of ${CurrencyUtils.formatAmount(budget, currencySim)} limit",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            } else {
-                                Text(
-                                    text = "No monthly limit set for this book",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium)
-            ) {
-                // Total Money I Owe
-                SecondaryCard(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { onNavigateToAccounts(null, true) }
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(Dimens.SpacingMedium),
-                        // Fix 3: Center-align both items in the card
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            // Fix 3: Center the icon and label row
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.error.copy(alpha = 0.12f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    Icons.Default.CreditCardOff,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(Dimens.SpacingSmall))
                             Text(
-                                text = "Total Money I Owe",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = "See all ›",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
                             )
                         }
-                        Text(
-                            text = CurrencyUtils.formatAmount(totalAmountOwed, currencySim),
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.error,
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth()
+                    }
+
+                    if (transactions.isEmpty()) {
+                        SecondaryCard {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 28.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "No transactions for this period",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else {
+                        TransactionListSection(
+                            transactions = transactions.take(10),
+                            categories = categories,
+                            accounts = accounts,
+                            currencySim = currencySim,
+                            onTransactionClick = { onEditTransaction(it) }
                         )
                     }
                 }
 
-                val availableGiftCards = giftCards.filter {
-                    !it.isUsed && (it.purchaseDate + it.validityDays * 24L * 60 * 60 * 1000) > System.currentTimeMillis()
-                }
-                val availableValue = availableGiftCards.sumOf { it.amount }
-                // Gift Cards
-                SecondaryCard(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { onNavigateToGiftCards() }
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(Dimens.SpacingMedium),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    Icons.Default.CardGiftcard,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(Dimens.SpacingSmall))
-                            Text(
-                                text = "Gift Cards (${availableGiftCards.size})",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Text(
-                            text = CurrencyUtils.formatAmount(availableValue, currencySim),
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
+                BottomFloatingNavSpacer(extraHeight = 124.dp)
             }
+        }
 
-            val isAccountsHomeExpanded by viewModel.isAccountsHomeExpanded.collectAsStateWithLifecycle()
-            AccountsHomeModule(
-                accounts = accounts,
-                accountBalances = accountBalances,
-                appSettings = appSettings,
-                isExpanded = isAccountsHomeExpanded,
-                onToggleExpand = { viewModel.toggleAccountsHomeExpansion() },
-                currencySim = currencySim,
-                onAccountClick = { accountId ->
-                    onNavigateToAccounts(accountId, false)
-                },
-                onSeeAllClick = { onNavigateToAccounts(null, false) },
-                onSaveCategories = { newCategories ->
-                    viewModel.updateHomeAccountCategories(newCategories)
+        if (activeBook != null) {
+            StaticTransactionFabs(
+                onNewTransaction = { onAddTransaction(null) },
+                onFromTemplate = { showTemplatesSheet = true },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = Dimens.SpacingLarge, bottom = Dimens.FloatingFabClearance)
+            )
+        }
+    }
+
+    if (showTemplatesSheet) {
+        QuickTemplatesBottomSheet(
+            templates = allTemplates,
+            currencySim = currencySim,
+            categories = categories,
+            accounts = accounts,
+            logInstantly = appSettings.logTemplatesInstantly,
+            onLogInstantlyChange = { viewModel.updateLogTemplatesInstantly(it) },
+            onDismiss = { showTemplatesSheet = false },
+            onTemplateSelected = { template ->
+                showTemplatesSheet = false
+                if (appSettings.logTemplatesInstantly) {
+                    viewModel.logTransactionFromTemplate(template)
+                } else {
+                    onAddTransaction(viewModel.getPrefillFromTemplate(template))
                 }
+            },
+            onNewTemplate = {
+                showTemplatesSheet = false
+                showSaveTemplateSheet = true
+            },
+            onManageTemplates = {
+                showTemplatesSheet = false
+                onManageTemplates()
+            }
+        )
+    }
+
+    if (showSaveTemplateSheet) {
+        SaveTemplateBottomSheet(
+            viewModel = viewModel,
+            onDismiss = { showSaveTemplateSheet = false },
+            onConfirm = { template ->
+                viewModel.addTemplate(
+                    name = template.name,
+                    amount = template.amount,
+                    type = template.type,
+                    category = template.category,
+                    subCategory = template.subCategory,
+                    accountId = template.linkedAccountId,
+                    toAccountId = template.toAccountId,
+                    budgetBookId = template.linkedBudgetBookId,
+                    description = template.description,
+                    iconName = template.iconName,
+                    emojiValue = template.emojiValue,
+                    colorHex = template.colorHex
+                )
+                showSaveTemplateSheet = false
+            },
+            accounts = accounts,
+            categories = categories,
+            budgetBooks = budgetBooks,
+            currencySim = currencySim
+        )
+    }
+}
+
+@Composable
+private fun HomeBudgetCard(
+    spent: Double,
+    monthlyLimit: Double?,
+    selectedCal: Calendar,
+    currencySim: String,
+    onClick: () -> Unit
+) {
+    val now = remember { Calendar.getInstance() }
+    val selectedYear = selectedCal.get(Calendar.YEAR)
+    val selectedMonth = selectedCal.get(Calendar.MONTH)
+    val nowYear = now.get(Calendar.YEAR)
+    val nowMonth = now.get(Calendar.MONTH)
+
+    val daysInMonth = selectedCal.getActualMaximum(Calendar.DAY_OF_MONTH).coerceAtLeast(1)
+    val isCurrentMonth = selectedYear == nowYear && selectedMonth == nowMonth
+    val isPastMonth = (selectedYear < nowYear) || (selectedYear == nowYear && selectedMonth < nowMonth)
+
+    val daysElapsed = when {
+        isCurrentMonth -> now.get(Calendar.DAY_OF_MONTH).coerceIn(1, daysInMonth)
+        isPastMonth -> daysInMonth
+        else -> 0
+    }
+    val daysLeft = when {
+        isCurrentMonth -> (daysInMonth - now.get(Calendar.DAY_OF_MONTH)).coerceAtLeast(0)
+        isPastMonth -> 0
+        else -> daysInMonth
+    }
+
+    val headerLabel = if (isCurrentMonth) {
+        "Spent this month"
+    } else {
+        "Spent in ${SimpleDateFormat("MMMM yyyy", Locale.US).format(selectedCal.time)}"
+    }
+
+    val hasValidLimit = monthlyLimit != null && monthlyLimit > 0.0
+    val positiveColor = Color(0xFF66BB6A)
+    val daysLeftText = if (daysLeft == 1) "1 day left" else "$daysLeft days left"
+    val avgDaily = if (daysElapsed > 0) spent / daysElapsed else 0.0
+
+    PrimaryCard(
+        modifier = Modifier
+            .animateContentSize()
+            .clickable { onClick() }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = headerLabel,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            val pendingCardAlerts by viewModel.pendingCardAlerts.collectAsStateWithLifecycle()
-            val isThresholdAlertsExpanded by viewModel.isThresholdAlertsExpanded.collectAsStateWithLifecycle()
-            ThresholdAlertCarousel(
-                pendingCards = pendingCardAlerts,
-                isExpanded = isThresholdAlertsExpanded,
-                onToggleExpand = { viewModel.toggleThresholdAlertsExpansion() },
-                currencySim = currencySim,
-                onCardClick = { cardId ->
-                    onNavigateToAccounts(cardId, true)
-                },
-                onSeeAllClick = { onNavigateToAccounts(null, false) }
+            Text(
+                text = CurrencyUtils.formatAmountSmart(spent, currencySim),
+                style = MaterialTheme.typography.headlineLarge,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
 
-            SectionHeader("Recent this month", modifier = Modifier.padding(top = 0.dp, bottom = 0.dp))
-            
-            if (transactions.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxWidth().height(100.dp),
-                    contentAlignment = Alignment.Center
+            if (hasValidLimit) {
+                val limit = monthlyLimit
+                val ratio = spent / limit
+                val percentUsed = (ratio * 100).toInt()
+                val isOver = spent > limit
+                val diff = abs(spent - limit)
+                val plannedDaily = limit / daysInMonth
+
+                Text(
+                    text = "of ${CurrencyUtils.formatAmountSmart(limit, currencySim)} planned",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(2.dp))
+
+                // Progress bar with distinct overflow segment
+                BudgetOverflowProgressBar(
+                    spent = spent,
+                    limit = limit,
+                    baseColor = MaterialTheme.colorScheme.primary,
+                    overflowColor = MaterialTheme.colorScheme.error,
+                    trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                )
+
+                Spacer(modifier = Modifier.height(2.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("No records found", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
+                    Text(
+                        text = if (isOver) {
+                            "${CurrencyUtils.formatAmountSmart(diff, currencySim)} over"
+                        } else {
+                            "${CurrencyUtils.formatAmountSmart(diff, currencySim)} left"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isOver) MaterialTheme.colorScheme.error else positiveColor
+                    )
+
+                    Text(
+                        text = "$percentUsed% used",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
                 }
+
+                val pacingLine = when {
+                    isOver -> buildList {
+                        if (daysElapsed > 0) {
+                            add("Avg ${CurrencyUtils.formatAmountSmart(avgDaily, currencySim)}/day")
+                        }
+                        add("plan ${CurrencyUtils.formatAmountSmart(plannedDaily, currencySim)}/day")
+                        if (daysLeft > 0) add(daysLeftText)
+                    }.joinToString(" · ")
+                    daysLeft > 0 -> {
+                        val safeDaily = (limit - spent).coerceAtLeast(0.0) / daysLeft
+                        "Safe ${CurrencyUtils.formatAmountSmart(safeDaily, currencySim)}/day · $daysLeftText"
+                    }
+                    else -> buildList {
+                        if (daysElapsed > 0) {
+                            add("Avg ${CurrencyUtils.formatAmountSmart(avgDaily, currencySim)}/day")
+                        }
+                        add("plan ${CurrencyUtils.formatAmountSmart(plannedDaily, currencySim)}/day")
+                    }.joinToString(" · ")
+                }
+
+                Text(
+                    text = pacingLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             } else {
-                TransactionListSection(
-                    transactions = transactions.take(10),
-                    categories = categories,
-                    accounts = accounts,
-                    currencySim = currencySim,
-                    onTransactionClick = onEditTransaction
+                Text(
+                    text = "No monthly limit set",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                val fallbackLine = buildList {
+                    if (daysElapsed > 0) {
+                        add("Avg ${CurrencyUtils.formatAmountSmart(avgDaily, currencySim)}/day")
+                    }
+                    if (isCurrentMonth && daysLeft > 0) {
+                        add(daysLeftText)
+                    }
+                }.joinToString(" · ")
+
+                if (fallbackLine.isNotEmpty()) {
+                    Text(
+                        text = fallbackLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BudgetOverflowProgressBar(
+    spent: Double,
+    limit: Double,
+    baseColor: Color,
+    overflowColor: Color,
+    trackColor: Color
+) {
+    val barHeight = 10.dp
+    if (limit <= 0.0) return
+
+    if (spent <= limit) {
+        val fraction = (spent / limit).coerceIn(0.0, 1.0).toFloat()
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(barHeight)
+                .clip(CircleShape)
+                .background(trackColor)
+        ) {
+            if (fraction > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction)
+                        .fillMaxHeight()
+                        .clip(CircleShape)
+                        .background(baseColor)
                 )
             }
-            
-            Spacer(modifier = Modifier.height(80.dp))
         }
-
-        if (showTemplatesSheet) {
-            QuickTemplatesBottomSheet(
-                templates = allTemplates,
-                currencySim = currencySim,
-                categories = categories,
-                accounts = accounts,
-                logInstantly = appSettings.logTemplatesInstantly,
-                onLogInstantlyChange = { viewModel.updateLogTemplatesInstantly(it) },
-                onDismiss = { showTemplatesSheet = false },
-                onTemplateSelected = { template ->
-                    showTemplatesSheet = false
-                    if (appSettings.logTemplatesInstantly) {
-                        viewModel.logTransactionFromTemplate(template)
-                    } else {
-                        onAddTransaction(viewModel.getPrefillFromTemplate(template))
-                    }
-                },
-                onNewTemplate = {
-                    showTemplatesSheet = false
-                    showSaveTemplateSheet = true
-                },
-                onManageTemplates = {
-                    showTemplatesSheet = false
-                    onManageTemplates()
-                }
+    } else {
+        val baseWeight = (limit / spent).toFloat().coerceIn(0.05f, 0.95f)
+        val overflowWeight = (1f - baseWeight).coerceAtLeast(0.05f)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(barHeight),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(baseWeight)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(topStart = 50.dp, bottomStart = 50.dp))
+                    .background(baseColor)
             )
-        }
-
-        if (showSaveTemplateSheet) {
-            SaveTemplateBottomSheet(
-                viewModel = viewModel,
-                onDismiss = { showSaveTemplateSheet = false },
-                onConfirm = { template ->
-                    viewModel.addTemplate(
-                        name = template.name,
-                        amount = template.amount,
-                        type = template.type,
-                        category = template.category,
-                        subCategory = template.subCategory,
-                        accountId = template.linkedAccountId,
-                        toAccountId = template.toAccountId,
-                        budgetBookId = template.linkedBudgetBookId,
-                        description = template.description,
-                        iconName = template.iconName,
-                        emojiValue = template.emojiValue,
-                        colorHex = template.colorHex
-                    )
-                    showSaveTemplateSheet = false
-                },
-                accounts = accounts,
-                categories = categories,
-                budgetBooks = budgetBooks,
-                currencySim = currencySim
+            Box(
+                modifier = Modifier
+                    .weight(overflowWeight)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(topEnd = 50.dp, bottomEnd = 50.dp))
+                    .background(overflowColor)
             )
         }
     }
@@ -446,17 +591,18 @@ fun ThresholdAlertCarousel(
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         if (pendingCards.isEmpty()) {
-            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                Surface(
-                    color = Color(0xFFE8F5E9),
-                    shape = CircleShape,
-                    modifier = Modifier.padding(horizontal = 16.dp)
+            SecondaryCard {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 12.dp, horizontal = 16.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "✅ All spend thresholds met!",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color(0xFF2E7D32),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        text = "All spend thresholds met",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color(0xFF66BB6A),
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
@@ -468,32 +614,42 @@ fun ThresholdAlertCarousel(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     Icon(
-                        imageVector = if (isExpanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(24.dp)
+                        imageVector = if (isExpanded) Icons.Default.ArrowDropDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = if (isExpanded) "Collapse threshold alerts" else "Expand threshold alerts",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(22.dp)
                     )
-                    Text("⚠️", modifier = Modifier.padding(horizontal = 4.dp))
                     Text(
-                        text = "Threshold Alerts (${pendingCards.size})",
+                        text = "Threshold alerts (${pendingCards.size})",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
-                TextButton(onClick = onSeeAllClick) {
-                    Text("See all ›", style = MaterialTheme.typography.labelLarge)
+                TextButton(
+                    onClick = onSeeAllClick,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        text = "See all ›",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
-            
+
             AnimatedVisibility(visible = isExpanded) {
                 LazyRow(
-                    contentPadding = PaddingValues(top = 4.dp),
+                    contentPadding = PaddingValues(top = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    items(pendingCards) { card ->
+                    items(pendingCards, key = { it.cardId }) { card ->
                         AlertTile(card, currencySim, onClick = { onCardClick(card.cardId) })
                     }
                 }
@@ -506,60 +662,71 @@ fun ThresholdAlertCarousel(
 fun AlertTile(card: CardSpendStatus, currencySim: String, onClick: () -> Unit) {
     val progress = if (card.threshold > 0) (card.currentSpend / card.threshold).coerceIn(0.0, 1.0) else 0.0
     val color = when {
-        progress < 0.3 -> Color(0xFFC62828) // Red
-        progress < 0.7 -> Color(0xFFEF6C00) // Orange
-        else -> Color(0xFF2E7D32) // Green
+        progress < 0.3 -> MaterialTheme.colorScheme.error
+        progress < 0.7 -> Color(0xFFFF9800)
+        else -> Color(0xFF66BB6A)
     }
-    
-    val remaining = card.threshold - card.currentSpend
+    val remaining = (card.threshold - card.currentSpend).coerceAtLeast(0.0)
+    val timeLeftLabel = remember(card.cycleEndMs) {
+        card.cycleEndMs?.let { formatCycleTimeLeft(it) }
+    }
 
     SecondaryCard(
         modifier = Modifier
-            .width(160.dp)
-            .height(90.dp)
+            .width(172.dp)
             .clickable { onClick() }
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = card.cardName,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    LinearProgressIndicator(
-                        progress = { progress.toFloat() },
-                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-                        color = color,
-                        trackColor = color.copy(alpha = 0.1f)
-                    )
-                    Text(
-                        text = "${CurrencyUtils.formatAmount(remaining, currencySim)} left",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = color,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-            
-            if (card.daysLeftInCycle != null && card.daysLeftInCycle in 1..30) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(bottomStart = 8.dp),
-                    modifier = Modifier.align(Alignment.TopEnd)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = card.cardName,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            LinearProgressIndicator(
+                progress = { progress.toFloat() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(CircleShape),
+                color = color,
+                trackColor = color.copy(alpha = 0.16f)
+            )
+
+            Text(
+                text = "${CurrencyUtils.formatAmountSmart(remaining, currencySim)} left",
+                style = MaterialTheme.typography.labelMedium,
+                color = color,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            if (timeLeftLabel != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    Icon(
+                        imageVector = Icons.Default.Schedule,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp)
+                    )
                     Text(
-                        text = "⏳ ${card.daysLeftInCycle}d",
+                        text = timeLeftLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        fontWeight = FontWeight.Bold
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -567,44 +734,43 @@ fun AlertTile(card: CardSpendStatus, currencySim: String, onClick: () -> Unit) {
     }
 }
 
-@Composable
-fun RowScope.QuickStatusItem(
-    icon: ImageVector,
-    label: String,
-    amount: Double,
-    color: Color,
-    currencySim: String,
-    onClick: () -> Unit = {}
-) {
-    Row(
-        modifier = Modifier
-            .weight(1f)
-            .clip(RoundedCornerShape(Dimens.SpacingSmall))
-            .clickable { onClick() }
-            .padding(vertical = Dimens.SpacingSmall, horizontal = 4.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = color,
-            modifier = Modifier.size(32.dp)
-        )
-        Spacer(modifier = Modifier.width(Dimens.SpacingSmall))
-        Column {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = CurrencyUtils.formatAmount(amount, currencySim),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = color
-            )
-        }
+internal fun formatCycleTimeLeft(
+    cycleEndMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+): String {
+    if (cycleEndMs <= nowMs) return "Ends today"
+
+    val nowCal = Calendar.getInstance().apply {
+        timeInMillis = nowMs
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val endCal = Calendar.getInstance().apply {
+        timeInMillis = cycleEndMs
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+
+    var months = (endCal.get(Calendar.YEAR) - nowCal.get(Calendar.YEAR)) * 12 +
+        (endCal.get(Calendar.MONTH) - nowCal.get(Calendar.MONTH))
+    if (endCal.get(Calendar.DAY_OF_MONTH) < nowCal.get(Calendar.DAY_OF_MONTH)) {
+        months -= 1
+    }
+
+    if (months >= 1) {
+        return if (months == 1) "1 month left" else "$months months left"
+    }
+
+    val diffMs = (endCal.timeInMillis - nowCal.timeInMillis).coerceAtLeast(0L)
+    val days = ((diffMs + 43_200_000L) / 86_400_000L).toInt()
+    return when {
+        days <= 0 -> "Ends today"
+        days == 1 -> "1 day left"
+        else -> "$days days left"
     }
 }
 
@@ -657,24 +823,6 @@ fun AccountsHomeModule(
 
     val lazyListState = rememberLazyListState()
 
-    val activeCategoryTitle by remember(displayedAccounts, lazyListState) {
-        derivedStateOf {
-            val layoutInfo = lazyListState.layoutInfo
-            val visibleItems = layoutInfo.visibleItemsInfo
-            if (visibleItems.isEmpty() || displayedAccounts.isEmpty()) {
-                ""
-            } else {
-                val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
-                val closestItem = visibleItems.minByOrNull { item ->
-                    val itemCenter = item.offset + item.size / 2
-                    kotlin.math.abs(itemCenter - viewportCenter)
-                } ?: visibleItems.first()
-                val account = displayedAccounts.getOrNull(closestItem.index)
-                account?.let { getHomeCategoryTitle(it.type) } ?: ""
-            }
-        }
-    }
-
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -683,14 +831,16 @@ fun AccountsHomeModule(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Icon(
-                    imageVector = if (isExpanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = if (isExpanded) "Collapse Accounts" else "Expand Accounts",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(24.dp)
+                    imageVector = if (isExpanded) Icons.Default.ArrowDropDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = if (isExpanded) "Collapse accounts" else "Expand accounts",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(22.dp)
                 )
-                Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = "Accounts",
                     style = MaterialTheme.typography.titleMedium,
@@ -698,95 +848,62 @@ fun AccountsHomeModule(
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
-            TextButton(onClick = onSeeAllClick) {
-                Text("See all ›", style = MaterialTheme.typography.labelLarge)
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = { showCustomizeDialog = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        text = "Customize",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(
+                    onClick = onSeeAllClick,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        text = "See all ›",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
 
         AnimatedVisibility(visible = isExpanded) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = Dimens.SpacingSmall)
-            ) {
-                if (enabledCategories.isEmpty()) {
-                    Column(
+            if (displayedAccounts.isEmpty()) {
+                SecondaryCard(modifier = Modifier.padding(top = 4.dp)) {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = Dimens.SpacingMedium),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                            .padding(vertical = 16.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "No accounts selected for Home",
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = "No accounts selected. Tap Customize to choose.",
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        TextButton(onClick = { showCustomizeDialog = true }) {
-                            Text("Customize", style = MaterialTheme.typography.labelMedium)
-                        }
                     }
-                } else if (displayedAccounts.isEmpty()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = Dimens.SpacingMedium),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "No active accounts in selected categories",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            } else {
+                LazyRow(
+                    state = lazyListState,
+                    contentPadding = PaddingValues(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(displayedAccounts, key = { it.id }) { account ->
+                        val balance = accountBalances[account.id] ?: account.currentBalance
+                        AccountHomeCard(
+                            account = account,
+                            balance = balance,
+                            currencySim = currencySim,
+                            onClick = { onAccountClick(account.id) }
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        TextButton(onClick = { showCustomizeDialog = true }) {
-                            Text("Customize", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = Dimens.SpacingSmall),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = activeCategoryTitle,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            letterSpacing = 1.sp
-                        )
-                        TextButton(
-                            onClick = { showCustomizeDialog = true },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Text(
-                                text = "Customize",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    LazyRow(
-                        state = lazyListState,
-                        horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium),
-                        contentPadding = PaddingValues(bottom = 4.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        items(
-                            items = displayedAccounts,
-                            key = { it.id }
-                        ) { account ->
-                            AccountHomeCard(
-                                account = account,
-                                balance = accountBalances[account.id] ?: account.currentBalance,
-                                currencySim = currencySim,
-                                onClick = { onAccountClick(account.id) }
-                            )
-                        }
                     }
                 }
             }
@@ -795,18 +912,20 @@ fun AccountsHomeModule(
 
     if (showCustomizeDialog) {
         val predefinedTypes = listOf(
+            "CASH" to "Cash",
+            "WALLET" to "Digital Wallets",
             "BANK" to "Bank Accounts",
             "CREDIT_CARD" to "Credit Cards",
-            "CASH" to "Cash Wallets",
-            "WALLET" to "Digital Wallets",
             "GIFT_CARD" to "Gift Cards"
         )
+        val predefinedCodes = predefinedTypes.map { it.first }.toSet()
         val customTypes = remember(accounts) {
-            accounts.map { it.type }.distinct().filter { type ->
-                predefinedTypes.none { it.first == type }
-            }.map { type ->
-                type to AccountUtils.formatAccountType(type)
-            }
+            accounts
+                .map { it.type }
+                .distinct()
+                .filter { it !in predefinedCodes }
+                .sorted()
+                .map { it to AccountUtils.formatAccountType(it) }
         }
         val allCategoryPairs = predefinedTypes + customTypes
 
@@ -831,9 +950,9 @@ fun AccountHomeCard(
 ) {
     val formattedBalance = remember(balance, currencySim) {
         if (balance >= 0) {
-            CurrencyUtils.formatAmount(balance, currencySim)
+            CurrencyUtils.formatAmountSmart(balance, currencySim)
         } else {
-            "-${CurrencyUtils.formatAmount(kotlin.math.abs(balance), currencySim)}"
+            "-${CurrencyUtils.formatAmountSmart(abs(balance), currencySim)}"
         }
     }
 
@@ -844,22 +963,21 @@ fun AccountHomeCard(
     }
 
     val balanceColor = when {
-        balance > 0 -> Color(0xFF2E7D32)
+        balance > 0 -> Color(0xFF66BB6A)
         balance < 0 -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurface
     }
 
     SecondaryCard(
         modifier = Modifier
-            .width(170.dp)
-            .height(88.dp)
+            .width(156.dp)
             .clickable { onClick() }
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = Dimens.SpacingMedium, vertical = Dimens.SpacingSmall),
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 text = account.name,
@@ -933,9 +1051,7 @@ fun CustomizeHomeAccountsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                onSave(selected)
-            }) {
+            TextButton(onClick = { onSave(selected) }) {
                 Text("Save")
             }
         },
@@ -945,15 +1061,4 @@ fun CustomizeHomeAccountsDialog(
             }
         }
     )
-}
-
-private fun getHomeCategoryTitle(typeCode: String): String {
-    return when (typeCode) {
-        "BANK" -> "BANK ACCOUNTS"
-        "CREDIT_CARD" -> "CREDIT CARDS"
-        "CASH" -> "CASH WALLETS"
-        "WALLET" -> "DIGITAL WALLETS"
-        "GIFT_CARD" -> "GIFT CARDS"
-        else -> AccountUtils.formatAccountType(typeCode).uppercase(Locale.ROOT)
-    }
 }

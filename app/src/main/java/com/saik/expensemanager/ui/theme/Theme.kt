@@ -15,6 +15,18 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+
+data class AppColors(
+    val dues: Color,
+    val positive: Color,
+    val secondaryText: Color
+)
+
+val LocalAppColors = staticCompositionLocalOf {
+    AppColors(DuesDark, PositiveDark, SecondaryTextDark)
+}
 
 private val DarkColorScheme =
   darkColorScheme(
@@ -168,5 +180,15 @@ fun MyApplicationTheme(
     }
   }
 
-  MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
+    val appColors = if (darkTheme) {
+        AppColors(DuesDark, PositiveDark, SecondaryTextDark)
+    } else {
+        AppColors(DuesLight, PositiveLight, SecondaryTextLight)
+    }
+
+    MaterialTheme(colorScheme = colorScheme, typography = Typography) {
+        CompositionLocalProvider(LocalAppColors provides appColors) {
+            content()
+        }
+    }
 }

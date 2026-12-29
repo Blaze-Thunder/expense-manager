@@ -48,24 +48,34 @@ fun StaticTransactionFabs(
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.End,
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         SmallFloatingActionButton(
             onClick = onFromTemplate,
             containerColor = MaterialTheme.colorScheme.secondaryContainer,
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            shape = RoundedCornerShape(12.dp)
+            shape = RoundedCornerShape(14.dp),
+            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp)
         ) {
-            Icon(Icons.Default.Style, contentDescription = "From Template")
+            Icon(
+                imageVector = Icons.Default.Style,
+                contentDescription = "Quick templates",
+                modifier = Modifier.size(20.dp)
+            )
         }
 
         FloatingActionButton(
             onClick = onNewTransaction,
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            shape = RoundedCornerShape(16.dp)
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            shape = RoundedCornerShape(16.dp),
+            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp)
         ) {
-            Icon(Icons.Default.Add, contentDescription = "New Transaction")
+            Icon(
+                imageVector = Icons.Default.Add,
+                contentDescription = "Add transaction",
+                modifier = Modifier.size(26.dp)
+            )
         }
     }
 }

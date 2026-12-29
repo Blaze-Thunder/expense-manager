@@ -10,8 +10,10 @@ import com.saik.expensemanager.ui.viewmodel.AppLockViewModel
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.compose.animation.*
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -230,7 +232,7 @@ fun ExitConfirmationDialog(
 
 sealed class NavigationTab(val route: String, val title: String, val icon: ImageVector) {
     data object Home : NavigationTab("home", "Home", Icons.Default.Home)
-    data object Transactions : NavigationTab("transactions", "Txns", Icons.AutoMirrored.Filled.ListAlt)
+    data object Transactions : NavigationTab("transactions", "Txns", Icons.AutoMirrored.Filled.ReceiptLong)
     data object Stats : NavigationTab("stats", "Stats", Icons.Default.PieChart)
     data object Accounts : NavigationTab("accounts", "Accounts", Icons.Default.AccountBalanceWallet)
     data object Settings : NavigationTab("settings", "Settings", Icons.Default.Settings)
@@ -255,55 +257,53 @@ fun OneUIBottomBar(
     modifier: Modifier = Modifier,
 ) {
     val pillShape = RoundedCornerShape(50)
-    val itemShape = RoundedCornerShape(50)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .padding(horizontal = 24.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f),
             shape = pillShape,
+            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
-                .shadow(6.dp, pillShape, clip = false),
+                .shadow(10.dp, pillShape, clip = false),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEach { tab ->
                     val selected = activeTabRoute == tab.route
                     val bgColor by animateColorAsState(
-                        if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+                        if (selected) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f) else Color.Transparent,
                         label = "tab_bg",
                     )
                     val contentColor by animateColorAsState(
-                        if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+                        if (selected) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                         label = "tab_content",
                     )
-                    Column(
+                    Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .clip(itemShape)
+                            .size(width = 56.dp, height = 46.dp)
+                            .clip(CircleShape)
                             .background(bgColor)
-                            .clickable { onTabClick(tab) }
-                            .padding(vertical = 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                            .clickable { onTabClick(tab) },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(tab.icon, tab.title, tint = contentColor, modifier = Modifier.size(22.dp))
-                        Text(
-                            tab.title,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = contentColor,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Icon(
+                            imageVector = tab.icon,
+                            contentDescription = tab.title,
+                            tint = contentColor,
+                            modifier = Modifier.size(24.dp),
                         )
                     }
                 }
@@ -320,9 +320,11 @@ fun MainAppScaffold(
 ) {
     var activeTabRoute by rememberSaveable { mutableStateOf(NavigationTab.Home.route) }
     var drillAccountId by rememberSaveable { mutableStateOf<Long?>(null) }
-    var autoExpandAccountId by rememberSaveable { mutableStateOf<Long?>(null) }
+    //var autoExpandAccountId by rememberSaveable { mutableStateOf<Long?>(null) }
     var drillGiftCardAccountId by rememberSaveable { mutableStateOf<Long?>(null) }
-    var shouldScrollToCreditCards by rememberSaveable { mutableStateOf(value = false) }
+    var pendingAccountsRevealId by rememberSaveable { mutableStateOf<Long?>(null) }
+    //var shouldScrollToCreditCards by rememberSaveable { mutableStateOf(value = false) }
+    var focusTransactionsSearch by remember { mutableStateOf(false) }
     val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
     var showExitDialog by rememberSaveable { mutableStateOf(value = false) }
 
@@ -438,39 +440,13 @@ fun MainAppScaffold(
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.surface,
-        bottomBar = {
-            if (!showTransactionEntry) {
-                OneUIBottomBar(
-                    tabs = tabs,
-                    activeTabRoute = activeTabRoute,
-                    onTabClick = { tab ->
-                        if (activeTabRoute != tab.route) {
-                            when (tab.route) {
-                                NavigationTab.Home.route -> viewModel.resetTransactionsCalendar()
-                                NavigationTab.Transactions.route -> {
-                                    viewModel.resetTransactionsCalendar()
-                                    viewModel.setViewMode(com.saik.expensemanager.ui.viewmodel.ViewMode.DAILY)
-                                }
-                                NavigationTab.Stats.route -> {
-                                    viewModel.resetStatsCalendar()
-                                    viewModel.setStatsViewMode(0)
-                                }
-                            }
-                            activeTabRoute = tab.route
-                            if (tab.route != NavigationTab.Accounts.route) drillAccountId = null
-                        }
-                    },
-                )
-            }
-        }
-    ) { innerPadding ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surface)
+    ) {
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(bottom = if (showTransactionEntry) 0.dp else innerPadding.calculateBottomPadding())
+            modifier = Modifier.fillMaxSize()
         ) {
             val isSubPage = activeTabRoute !in mainTabsRoutes
             
@@ -603,9 +579,8 @@ fun MainAppScaffold(
                                 NavigationTab.Home.route -> {
                                     HomeScreen(
                                         viewModel = viewModel,
-                                        onNavigateToAccounts = { cardId: Long?, scrollToCc: Boolean ->
-                                            autoExpandAccountId = cardId
-                                            shouldScrollToCreditCards = scrollToCc
+                                        onNavigateToAccounts = { accountId: Long? ->
+                                            pendingAccountsRevealId = accountId
                                             activeTabRoute = NavigationTab.Accounts.route
                                         },
                                         onNavigateToGiftCards = {
@@ -614,10 +589,16 @@ fun MainAppScaffold(
                                         },
                                         onNavigateToStats = { type ->
                                             viewModel.setStatsType(type)
+                                            viewModel.setStatsFilterTransactionTypes(
+                                                if (type == "EXPENSE") emptySet() else setOf(type)
+                                            )
                                             viewModel.setStatsViewMode(1) // Monthly
                                             viewModel.resetStatsCalendar()
                                             viewModel.setStatsFilterDateRange(null)
                                             activeTabRoute = NavigationTab.Stats.route
+                                        },
+                                        onNavigateToTransactions = {
+                                            activeTabRoute = NavigationTab.Transactions.route
                                         },
                                         onAddTransaction = { prefill ->
                                             transactionToEdit = prefill
@@ -634,6 +615,8 @@ fun MainAppScaffold(
                                 NavigationTab.Transactions.route -> {
                                     TransactionsScreen(
                                         viewModel = viewModel,
+                                        focusSearch = focusTransactionsSearch,
+                                        onSearchFocusHandled = { focusTransactionsSearch = false },
                                         onAddTransaction = { prefill ->
                                             transactionToEdit = prefill
                                             showTransactionEntry = true
@@ -658,25 +641,14 @@ fun MainAppScaffold(
                                     AccountsScreen(
                                         viewModel = viewModel,
                                         initialAccountIdToDetail = drillAccountId,
-                                        autoExpandAccountId = autoExpandAccountId,
-                                        onBackToAccountsList = { returningAccountId ->
+                                        revealAccountId = pendingAccountsRevealId,
+                                        onRevealHandled = { pendingAccountsRevealId = null },
+                                        onBackToAccountsList = { _ ->
                                             drillAccountId = null
-                                            if (returningAccountId != null) {
-                                                autoExpandAccountId = null
-                                                autoExpandAccountId = returningAccountId
-                                            }
                                         },
                                         onNavigateToGiftCards = { accountId ->
                                             drillGiftCardAccountId = accountId
                                             activeTabRoute = NavigationTab.GiftCards.route
-                                        },
-                                        scrollToCreditCards = shouldScrollToCreditCards,
-                                        onScrolledToCreditCards = { 
-                                            shouldScrollToCreditCards = false
-                                            autoExpandAccountId = null
-                                        },
-                                        onAutoScrollCompleted = {
-                                            autoExpandAccountId = null
                                         },
                                         onEditTransaction = { tx ->
                                             transactionToEdit = tx
@@ -712,6 +684,26 @@ fun MainAppScaffold(
                         }
                     }
                 }
+            }
+
+            if (!showTransactionEntry) {
+                OneUIBottomBar(
+                    tabs = tabs,
+                    activeTabRoute = activeTabRoute,
+                    onTabClick = { tab ->
+                        if (tab.route == NavigationTab.Accounts.route) {
+                            pendingAccountsRevealId = null
+                        }
+                        if (activeTabRoute != tab.route) {
+                            activeTabRoute = tab.route
+                            if (tab.route != NavigationTab.Accounts.route) drillAccountId = null
+                            if (tab.route != NavigationTab.Transactions.route) focusTransactionsSearch = false
+                        } else if (tab.route == NavigationTab.Transactions.route) {
+                            focusTransactionsSearch = true
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
             }
 
             AnimatedVisibility(

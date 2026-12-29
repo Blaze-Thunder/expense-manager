@@ -28,9 +28,17 @@ data class Transaction(
     val repetitiveOccurrenceDate: Long? = null,
     val isGeneratedFromRecurrence: Boolean = false,
     val linkedGiftCardId: Long? = null,
-    val isCreditCardPayment: Boolean = false
+    val isCreditCardPayment: Boolean = false,
+    val note: String? = null
 )
 
 val Transaction.isBalanceCorrection: Boolean
     get() = (description == "Balance Correction") || (category == "Adjustment")
+
+fun Transaction.matchesCategoryFilter(selectedCategories: Set<String>): Boolean {
+    if (selectedCategories.isEmpty()) return true
+    if (selectedCategories.contains(category)) return true
+    val sub = subCategory
+    return !sub.isNullOrEmpty() && selectedCategories.contains("$category/$sub")
+}
 

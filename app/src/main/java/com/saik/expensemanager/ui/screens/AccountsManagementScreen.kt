@@ -97,7 +97,10 @@ fun AccountsManagementScreen(
         },
         floatingActionButton = {
             if (!isReorderMode) {
-                FloatingActionButton(onClick = { showAddAccountDialog = true }) {
+                FloatingActionButton(
+                    onClick = { showAddAccountDialog = true },
+                    modifier = Modifier.navigationBarsPadding().padding(bottom = Dimens.FloatingFabClearance)
+                ) {
                     Icon(Icons.Default.Add, contentDescription = "Add Account")
                 }
             }
@@ -158,7 +161,7 @@ fun AccountsManagementScreen(
                     }
                 }
 
-                item { Spacer(modifier = Modifier.height(80.dp)) }
+                item { BottomFloatingNavSpacer(extraHeight = 72.dp) }
             }
         }
         
@@ -315,7 +318,7 @@ fun ReorderView(
                 }
             }
         }
-        item { Spacer(modifier = Modifier.height(100.dp)) }
+        item { BottomFloatingNavSpacer(extraHeight = 72.dp) }
     }
 }
 

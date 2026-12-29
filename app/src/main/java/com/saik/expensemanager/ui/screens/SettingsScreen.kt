@@ -356,7 +356,7 @@ fun SettingsScreen(
                 }
             }
             
-            Spacer(modifier = Modifier.height(Dimens.SpacingExtraLarge))
+            BottomFloatingNavSpacer()
         }
     }
 

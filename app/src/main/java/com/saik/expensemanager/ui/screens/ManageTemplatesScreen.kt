@@ -75,7 +75,10 @@ fun ManageTemplatesScreen(
         },
         floatingActionButton = {
             if (!isReorderMode) {
-                FloatingActionButton(onClick = { showAddTemplateSheet = true }) {
+                FloatingActionButton(
+                    onClick = { showAddTemplateSheet = true },
+                    modifier = Modifier.navigationBarsPadding().padding(bottom = Dimens.FloatingFabClearance)
+                ) {
                     Icon(Icons.Default.Add, contentDescription = "Add Template")
                 }
             }
@@ -116,6 +119,7 @@ fun ManageTemplatesScreen(
                         } else null
                     )
                 }
+                item { BottomFloatingNavSpacer(extraHeight = 72.dp) }
             }
         }
 

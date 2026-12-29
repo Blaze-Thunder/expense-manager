@@ -529,12 +529,10 @@ private fun AccountGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val balanceSignAdjust = if (account.isCreditCard) -balance else balance
-    val balanceColor = when {
-        balanceSignAdjust > 0 -> Color(0xFF4CAF50)
-        balanceSignAdjust < 0 -> Color(0xFFEF5350)
-        else -> Color.White.copy(alpha = 0.6f)
-    }
+    val display = AccountUtils.getAccountBalanceDisplay(account, balance, currencySim)
+    val amountColor = if (display.rawAdjustedValue == 0.0) {
+        Color.White.copy(alpha = 0.6f)
+    } else display.color
 
     Card(
         onClick = onClick,
@@ -553,7 +551,6 @@ private fun AccountGridCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // Icon circle
                 Box(
                     modifier = Modifier
                         .size(36.dp)
@@ -568,7 +565,6 @@ private fun AccountGridCard(
                         modifier = Modifier.size(18.dp)
                     )
                 }
-                // Account name (single line, ellipsis)
                 Text(
                     text = account.name,
                     style = MaterialTheme.typography.bodyMedium,
@@ -577,13 +573,17 @@ private fun AccountGridCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                // Balance (green positive, red negative)
                 Text(
-                    text = CurrencyUtils.formatAmount(balanceSignAdjust, currencySim)
-                        .replace(".00", ""),
+                    text = display.formattedAmount,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
-                    color = balanceColor,
+                    color = amountColor,
+                    maxLines = 1
+                )
+                Text(
+                    text = display.label,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                    color = Color.White.copy(alpha = 0.5f),
                     maxLines = 1
                 )
             }
@@ -653,12 +653,10 @@ private fun CompactRecentAccountChip(
     onClick: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val balanceSignAdjust = if (account.isCreditCard) -balance else balance
-    val balanceColor = when {
-        balanceSignAdjust > 0 -> Color(0xFF4CAF50)
-        balanceSignAdjust < 0 -> Color(0xFFEF5350)
-        else -> Color.White.copy(alpha = 0.6f)
-    }
+    val display = AccountUtils.getAccountBalanceDisplay(account, balance, currencySim)
+    val amountColor = if (display.rawAdjustedValue == 0.0) {
+        Color.White.copy(alpha = 0.6f)
+    } else display.color
 
     AssistChip(
         onClick = onClick,
@@ -674,11 +672,11 @@ private fun CompactRecentAccountChip(
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                     )
                     Text(
-                        text = CurrencyUtils.formatAmount(balanceSignAdjust, currencySim)
-                            .replace(".00", ""),
+                        text = display.formattedAmount,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = balanceColor
+                        color = amountColor,
+                        maxLines = 1
                     )
                 }
                 if (isSelected) {
@@ -716,7 +714,10 @@ private fun CompactRecentAccountChip(
         colors = AssistChipDefaults.assistChipColors(
             containerColor = if (isSelected) Color(0xFFF3A66B).copy(alpha = 0.1f) else Color(0xFF2D2824)
         ),
-        border = BorderStroke(if (isSelected) 2.dp else 1.dp, if (isSelected) Color(0xFFF3A66B) else Color.White.copy(alpha = 0.15f))
+        border = BorderStroke(
+            if (isSelected) 2.dp else 1.dp,
+            if (isSelected) Color(0xFFF3A66B) else Color.White.copy(alpha = 0.15f)
+        )
     )
 }
 

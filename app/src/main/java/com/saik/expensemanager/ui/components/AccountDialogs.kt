@@ -12,6 +12,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.saik.expensemanager.data.model.Account
 import com.saik.expensemanager.util.CurrencyUtils
+import com.saik.expensemanager.ui.theme.LocalAppColors
 
 @Composable
 fun AdjustBalanceDialog(
@@ -23,6 +24,7 @@ fun AdjustBalanceDialog(
 ) {
     var targetBalanceStr by remember { mutableStateOf("") }
     val target = targetBalanceStr.toDoubleOrNull()
+    val appColors = LocalAppColors.current
 
     val displayCurrent = if (account.isCreditCard) -currentCalculatedBalance else currentCalculatedBalance
 
@@ -63,7 +65,11 @@ fun AdjustBalanceDialog(
                         Text(
                             text = CurrencyUtils.formatAmountWithSign(diff, currencySim),
                             style = MaterialTheme.typography.bodySmall,
-                            color = if ((account.isCreditCard && diff <= 0) || (!account.isCreditCard && diff >= 0)) Color(0xFF2E7D32) else Color(0xFFC62828),
+                            color = if ((account.isCreditCard && diff <= 0) || (!account.isCreditCard && diff >= 0)) {
+                                appColors.positive
+                            } else {
+                                appColors.dues
+                            },
                             fontWeight = FontWeight.Bold
                         )
                     }

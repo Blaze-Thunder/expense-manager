@@ -79,7 +79,10 @@ fun CategoryManagementScreen(
             }
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { showAddCategoryDialog = true }) {
+            FloatingActionButton(
+                onClick = { showAddCategoryDialog = true },
+                modifier = Modifier.navigationBarsPadding().padding(bottom = Dimens.FloatingFabClearance)
+            ) {
                 Icon(Icons.Default.Add, contentDescription = "Add Category")
             }
         }
@@ -113,7 +116,7 @@ fun CategoryManagementScreen(
                     }
                 }
             }
-            item { Spacer(modifier = Modifier.height(80.dp)) }
+            item { BottomFloatingNavSpacer(extraHeight = 72.dp) }
         }
 
         if (showAddCategoryDialog) {

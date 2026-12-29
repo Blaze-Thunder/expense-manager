@@ -187,6 +187,79 @@ class FeeWaiverCalculationTest {
         assertEquals(0.0, payableVal, 0.0)
     }
 
+    @Test
+    fun testCalculateCurrentFeeCycleRange_InitialYear() {
+        val startDate = Calendar.getInstance().apply { set(2024, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        val nowMs = Calendar.getInstance().apply { set(2025, Calendar.JUNE, 15, 12, 0, 0) }.timeInMillis
+
+        val (cycleStart, cycleEnd) = calculateCurrentFeeCycleRange(startDate, nowMs)
+
+        val expectedStart = Calendar.getInstance().apply { set(2024, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        val expectedEnd = Calendar.getInstance().apply { set(2025, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+
+        assertEquals(expectedStart, cycleStart)
+        assertEquals(expectedEnd, cycleEnd)
+    }
+
+    @Test
+    fun testCalculateCurrentFeeCycleRange_RolloverNextYear() {
+        // Start date: 3 Dec 2024. Now: 4 Dec 2025 (after 1st anniversary)
+        val startDate = Calendar.getInstance().apply { set(2024, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        val nowMs = Calendar.getInstance().apply { set(2025, Calendar.DECEMBER, 4, 10, 0, 0) }.timeInMillis
+
+        val (cycleStart, cycleEnd) = calculateCurrentFeeCycleRange(startDate, nowMs)
+
+        val expectedStart = Calendar.getInstance().apply { set(2025, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        val expectedEnd = Calendar.getInstance().apply { set(2026, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+
+        assertEquals(expectedStart, cycleStart)
+        assertEquals(expectedEnd, cycleEnd)
+    }
+
+    @Test
+    fun testCalculateCurrentFeeCycleRange_MultipleYearsPassed() {
+        // Start date: 3 Dec 2022. Now: 10 Feb 2026 (in the 2025-2026 cycle)
+        val startDate = Calendar.getInstance().apply { set(2022, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        val nowMs = Calendar.getInstance().apply { set(2026, Calendar.FEBRUARY, 10, 15, 30, 0) }.timeInMillis
+
+        val (cycleStart, cycleEnd) = calculateCurrentFeeCycleRange(startDate, nowMs)
+
+        val expectedStart = Calendar.getInstance().apply { set(2025, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        val expectedEnd = Calendar.getInstance().apply { set(2026, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+
+        assertEquals(expectedStart, cycleStart)
+        assertEquals(expectedEnd, cycleEnd)
+    }
+
+    @Test
+    fun testFeeWaiverSpendResetsOnAnnualRollover() {
+        val startDate = Calendar.getInstance().apply { set(2024, Calendar.DECEMBER, 3, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        
+        val dateInYear1 = Calendar.getInstance().apply { set(2025, Calendar.JUNE, 1, 10, 0, 0) }.timeInMillis
+        val dateInYear2 = Calendar.getInstance().apply { set(2025, Calendar.DECEMBER, 10, 10, 0, 0) }.timeInMillis
+
+        val txYear1 = createTx(150000.0, "EXPENSE", "Shopping", date = dateInYear1)
+        val txYear2 = createTx(50000.0, "EXPENSE", "Electronics", date = dateInYear2)
+        val allTxs = listOf(txYear1, txYear2)
+
+        // On June 15, 2025 (Year 1: Dec 3, 2024 - Dec 3, 2025)
+        val nowYear1 = Calendar.getInstance().apply { set(2025, Calendar.JUNE, 15, 12, 0, 0) }.timeInMillis
+        val (range1Start, range1End) = calculateCurrentFeeCycleRange(startDate, nowYear1)
+        val period1Txs = allTxs.filter { it.dateTime in range1Start until range1End }
+        val spendYear1 = period1Txs.filter { isQualifying(it) }.sumOf { it.amount }
+
+        assertEquals(150000.0, spendYear1, 0.0)
+
+        // On Dec 15, 2025 (Year 2: Dec 3, 2025 - Dec 3, 2026)
+        val nowYear2 = Calendar.getInstance().apply { set(2025, Calendar.DECEMBER, 15, 12, 0, 0) }.timeInMillis
+        val (range2Start, range2End) = calculateCurrentFeeCycleRange(startDate, nowYear2)
+        val period2Txs = allTxs.filter { it.dateTime in range2Start until range2End }
+        val spendYear2 = period2Txs.filter { isQualifying(it) }.sumOf { it.amount }
+
+        // Year 1 spend should NOT be included in Year 2 spend
+        assertEquals(50000.0, spendYear2, 0.0)
+    }
+
     // Replication of the logic added to MainViewModel
     private fun isQualifying(tx: Transaction): Boolean {
         return tx.linkedAccountId == accountId && 

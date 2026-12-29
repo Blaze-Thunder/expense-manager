@@ -5,7 +5,8 @@ data class CardSpendStatus(
     val cardName: String,
     val threshold: Double,
     val currentSpend: Double,
-    val daysLeftInCycle: Int?
+    val daysLeftInCycle: Int?,
+    val cycleEndMs: Long? = null
 )
 
 data class CardSpendStatusRaw(

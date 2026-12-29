@@ -4,8 +4,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -15,6 +19,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +52,14 @@ object Dimens {
     
     val CardRadius = 16.dp
     val ListCardRadius = 12.dp
+
+    // Translucent floating navigation bar height: 58dp surface + 24dp vertical margins = 82dp
+    val FloatingNavHeight = 82.dp
+    val ActionGap = 16.dp
+
+    // Clearance for the floating translucent bottom navigation pill (82.dp + 16.dp gap = 98.dp)
+    val FloatingNavClearance = 98.dp
+    val FloatingFabClearance = 98.dp
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -249,6 +263,100 @@ fun SecondaryCard(
 }
 
 @Composable
+fun CompactDayTransactionRow(
+    tx: Transaction,
+    currencySim: String,
+    accounts: List<Account>,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val acc = remember(tx.linkedAccountId, accounts) { accounts.find { it.id == tx.linkedAccountId } }
+    val accName = acc?.name ?: "Acc"
+    val toAccName = remember(tx.type, tx.toAccountId, accounts) {
+        if (tx.type == "TRANSFER") accounts.find { it.id == tx.toAccountId }?.name ?: "Acc" else null
+    }
+    val isFeeWaiverEligible = remember(tx, acc) {
+        acc?.isCreditCard == true && acc.trackFeeWaiver && (
+            (tx.type == "EXPENSE" && !tx.isBalanceCorrection) ||
+                (tx.type == "INCOME" && (tx.category == "Refund" || tx.category == "Refunds"))
+            )
+    }
+
+    val title = tx.description.ifEmpty {
+        when (tx.type) {
+            "TRANSFER" -> "Transfer"
+            else -> tx.category
+        }
+    }
+
+    val subtitle = if (tx.type == "TRANSFER") {
+        if (toAccName != null) "$accName → $toAccName" else accName
+    } else {
+        val catLabel = if (!tx.subCategory.isNullOrEmpty()) tx.subCategory else tx.category
+        "$catLabel · $accName"
+    }
+
+    val amountColor = when (tx.type) {
+        "INCOME" -> Color(0xFF66BB6A)
+        "EXPENSE" -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (tx.description == "Balance Correction") FontWeight.Normal else FontWeight.SemiBold,
+                color = if (tx.description == "Balance Correction") {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isFeeWaiverEligible) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Fee-waiver eligible",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = CurrencyUtils.formatAmountWithSignSmart(tx.amount, currencySim, tx.type),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Bold,
+            color = amountColor,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
 fun TransactionCard(
     tx: Transaction,
     currencySim: String,
@@ -256,146 +364,12 @@ fun TransactionCard(
     accounts: List<Account>,
     onClick: () -> Unit
 ) {
-    val amountColor = when (tx.type) {
-        "INCOME" -> Color(0xFF2E7D32)
-        "EXPENSE" -> Color(0xFFC62828)
-        else -> MaterialTheme.colorScheme.primary
-    }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(Dimens.ListCardRadius))
-            .clickable { onClick() },
-        color = Color.Transparent
-    ) {
-        Row(
-            modifier = Modifier
-                .padding(horizontal = Dimens.SpacingLarge, vertical = Dimens.SpacingSmall),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium)
-        ) {
-            // Icon resolution - Optimized with remember
-            val displayCat by remember(tx.category, tx.subCategory, tx.type, categories) {
-                derivedStateOf {
-                    val parent = categories.find { it.name == tx.category && it.type == tx.type && it.parentId == null }
-                    if (!tx.subCategory.isNullOrEmpty()) {
-                        categories.find { it.name == tx.subCategory && it.type == tx.type && it.parentId == parent?.id } 
-                            ?: categories.find { it.name == tx.subCategory && it.type == tx.type && it.parentId != null }
-                    } else parent ?: categories.find { it.name == tx.category && it.type == tx.type }
-                }
-            }
-
-            val iconName = displayCat?.iconName ?: (if (tx.type == "TRANSFER") "SwapHoriz" else "Label")
-            val iconColor = displayCat?.color?.let { Color(it) } ?: amountColor
-            
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(iconColor.copy(alpha = 0.12f)),
-                contentAlignment = Alignment.Center
-            ) {
-                if (tx.type == "TRANSFER") {
-                    Icon(Icons.Default.SwapHoriz, null, tint = iconColor, modifier = Modifier.size(20.dp))
-                } else {
-                    val isEmoji = iconName.isNotEmpty() && !CategoryUtils.iconList.contains(iconName)
-                    if (isEmoji) {
-                        Text(iconName, fontSize = 18.sp)
-                    } else {
-                        Icon(
-                            imageVector = CategoryUtils.getCategoryIcon(iconName),
-                            contentDescription = null,
-                            tint = iconColor,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
-
-            // Content
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = tx.description.ifEmpty { if (tx.type == "TRANSFER") "Transfer" else tx.category },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = if (tx.description == "Balance Correction") FontWeight.Normal else FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = if (tx.description == "Balance Correction") MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f, fill = false),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (tx.type != "TRANSFER") {
-                            val categoryText = if (!tx.subCategory.isNullOrEmpty()) "${tx.category}/${tx.subCategory}" else tx.category
-                            Text(categoryText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("•", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        val acc = remember(tx.linkedAccountId, accounts) { accounts.find { it.id == tx.linkedAccountId } }
-                        val accName = acc?.name ?: "Acc"
-                        val toAccName = remember(tx.type, tx.toAccountId, accounts) { if (tx.type == "TRANSFER") accounts.find { it.id == tx.toAccountId }?.name ?: "Acc" else null }
-                        Text(
-                            text = if (toAccName != null) "$accName → $toAccName" else accName,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        
-                        // Fee-waiver eligibility indicator
-                        val isFeeWaiverEligible = remember(tx, acc) {
-                            acc?.isCreditCard == true && acc.trackFeeWaiver && (
-                                (tx.type == "EXPENSE" && !tx.isBalanceCorrection) ||
-                                (tx.type == "INCOME" && (tx.category == "Refund" || tx.category == "Refunds"))
-                            )
-                        }
-                        if (isFeeWaiverEligible) {
-                            Icon(
-                                imageVector = Icons.Default.CheckCircle,
-                                contentDescription = "Fee-waiver eligible",
-                                tint = Color(0xFF2E7D32),
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                    if (tx.isGeneratedFromRecurrence) {
-                        Text(
-                            text = "Recurring",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.secondary,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(start = 8.dp)
-                        )
-                    }
-                }
-            }
-
-            // Amount and Time
-            Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    text = CurrencyUtils.formatAmountWithSign(tx.amount, currencySim, tx.type),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = amountColor
-                )
-                val timeStr = remember(tx.dateTime) {
-                    SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(tx.dateTime))
-                }
-                Text(
-                    text = timeStr,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                )
-            }
-        }
-    }
+    CompactDayTransactionRow(
+        tx = tx,
+        currencySim = currencySim,
+        accounts = accounts,
+        onClick = onClick
+    )
 }
 
 @Composable
@@ -428,9 +402,31 @@ fun TransactionListSection(
         }.toList().sortedByDescending { it.first }
     }
 
-    Column(modifier = modifier.fillMaxWidth()) {
-        grouped.forEach { (dateMs, txs) ->
-            if (showDateHeaders) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium)
+    ) {
+        if (!showDateHeaders) {
+            SecondaryCard {
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    transactions.forEachIndexed { index, tx ->
+                        CompactDayTransactionRow(
+                            tx = tx,
+                            currencySim = currencySim,
+                            accounts = accounts,
+                            onClick = { onTransactionClick(tx) }
+                        )
+                        if (index < transactions.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            grouped.forEach { (dateMs, txs) ->
                 val dayTotal = txs.filter { !it.isBalanceCorrection }.sumOf { 
                     when (it.type) {
                         "INCOME" -> it.amount
@@ -440,73 +436,86 @@ fun TransactionListSection(
                 }
                 val dailyBalance: Double? = showDailyBalances?.get(dateMs)
                 val hasDailyBalance = dailyBalance != null
+                val dateLabel = remember(dateMs) {
+                    SimpleDateFormat("EEE, d MMM", Locale.US).format(Date(dateMs))
+                }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
-                        .padding(horizontal = Dimens.SpacingLarge, vertical = Dimens.SpacingSmall),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // --- LEFT: date label (allows wrapping) ---
-                    Text(
-                        text = SimpleDateFormat("EEEE, d MMM yyyy", Locale.US).format(Date(dateMs)),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.weight(1f, fill = false),
-                        maxLines = 2,
-                        softWrap = true
-                    )
-
-                    if (hasDailyBalance) {
-                        // --- RIGHT: Two-line stacked Column — net total above, Bal: closing below ---
-                        Column(
-                            horizontalAlignment = Alignment.End
+                SecondaryCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = CurrencyUtils.formatAmountWithSign(dayTotal, ""),
+                                text = dateLabel,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = if (dayTotal > 0) Color(0xFF2E7D32) else if (dayTotal < 0) Color(0xFFC62828) else MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f, fill = false),
+                                maxLines = 2,
+                                softWrap = true
                             )
-                            /*
-                             * Balance color convention:
-                             *   For Cash / Wallet / Bank:   positive = muted green (funds), negative = muted red (overdraft)
-                             *   For Credit Cards:          debt (negative) = muted red, credit overpayment (positive) = muted green
-                             *   Use muted tones so the net total remains the visually dominant figure.
-                             */
-                            val balanceColor = when {
-                                dailyBalance > 0 -> Color(0xFF4CAF50).copy(alpha = 0.6f)   // muted green
-                                dailyBalance < 0 -> Color(0xFFEF5350).copy(alpha = 0.6f)   // muted red
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+
+                            if (hasDailyBalance) {
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text(
+                                        text = CurrencyUtils.formatAmountWithSignSmart(dayTotal, currencySim),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = when {
+                                            dayTotal > 0 -> Color(0xFF66BB6A)
+                                            dayTotal < 0 -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                    val balanceColor = when {
+                                        dailyBalance > 0 -> Color(0xFF4CAF50).copy(alpha = 0.6f)
+                                        dailyBalance < 0 -> Color(0xFFEF5350).copy(alpha = 0.6f)
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                    }
+                                    Text(
+                                        text = "Bal: " + CurrencyUtils.formatAmount(dailyBalance, currencySim),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = balanceColor,
+                                        maxLines = 1
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = CurrencyUtils.formatAmountWithSignSmart(dayTotal, currencySim),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = when {
+                                        dayTotal > 0 -> Color(0xFF66BB6A)
+                                        dayTotal < 0 -> MaterialTheme.colorScheme.error
+                                        else -> MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
                             }
-                            Text(
-                                text = "Bal: " + CurrencyUtils.formatAmount(dailyBalance, currencySim),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = balanceColor,
-                                maxLines = 1
-                            )
                         }
-                    } else {
-                        // --- RIGHT (no balance): existing single-line net total ---
-                        Text(
-                            text = CurrencyUtils.formatAmountWithSign(dayTotal, ""),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (dayTotal > 0) Color(0xFF2E7D32) else if (dayTotal < 0) Color(0xFFC62828) else MaterialTheme.colorScheme.onSurface
-                        )
+
+                        txs.forEachIndexed { index, tx ->
+                            CompactDayTransactionRow(
+                                tx = tx,
+                                currencySim = currencySim,
+                                accounts = accounts,
+                                onClick = { onTransactionClick(tx) }
+                            )
+                            if (index < txs.lastIndex) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+                                )
+                            }
+                        }
                     }
-                }
-            }
-            txs.forEach { tx ->
-                var visible by remember { mutableStateOf(false) }
-                LaunchedEffect(Unit) { visible = true }
-                AnimatedVisibility(
-                    visible = visible,
-                    enter = fadeIn(tween(400)) + slideInVertically { it / 2 }
-                ) {
-                    TransactionCard(tx, currencySim, categories, accounts) { onTransactionClick(tx) }
                 }
             }
         }
@@ -521,7 +530,7 @@ fun TransactionListItem(
     accounts: List<Account>,
     onClick: () -> Unit
 ) {
-    TransactionCard(tx, currencySim, categories, accounts, onClick)
+    CompactDayTransactionRow(tx, currencySim, accounts, onClick)
 }
 
 @Composable
@@ -544,5 +553,329 @@ fun SummaryFlowItem(label: String, amount: Double, color: Color, currencySim: St
     Column {
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(CurrencyUtils.formatAmount(amount, currencySim), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = color)
+    }
+}
+
+@Composable
+fun BottomFloatingNavSpacer(extraHeight: androidx.compose.ui.unit.Dp = 0.dp) {
+    Spacer(
+        modifier = Modifier
+            .navigationBarsPadding()
+            .height(Dimens.FloatingNavClearance + extraHeight)
+    )
+}
+
+@Composable
+fun BudgetBookChipRow(
+    budgetBooks: List<BudgetBook>,
+    activeBookId: Long?,
+    onBookSelected: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(activeBookId, budgetBooks) {
+        val index = budgetBooks.indexOfFirst { it.id == activeBookId }
+        if (index >= 0) {
+            listState.animateScrollToItem(index)
+        }
+    }
+
+    LazyRow(
+        state = listState,
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = Dimens.SpacingLarge),
+        horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        itemsIndexed(budgetBooks, key = { _, book -> book.id }) { _, book ->
+            val selected = book.id == activeBookId
+            Surface(
+                onClick = { onBookSelected(book.id) },
+                shape = RoundedCornerShape(50),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    Color.Transparent
+                },
+                border = if (selected) null else BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                )
+            ) {
+                Text(
+                    text = book.name,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun PeriodStepper(
+    periodLabel: String,
+    onPrevClick: () -> Unit,
+    onNextClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    showArrows: Boolean = true,
+    trailingContent: (@Composable () -> Unit)? = null
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = Dimens.SpacingLarge, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            if (showArrows) {
+                IconButton(
+                    onClick = onPrevClick,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        contentDescription = "Previous period",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.size(36.dp))
+            }
+
+            Text(
+                text = periodLabel,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            if (showArrows) {
+                IconButton(
+                    onClick = onNextClick,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Next period",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.size(36.dp))
+            }
+        }
+
+        if (trailingContent != null) {
+            trailingContent()
+        }
+    }
+}
+
+@Composable
+fun PeriodModeDropdown(
+    modes: List<String>,
+    selectedMode: String,
+    onModeSelected: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Surface(
+            onClick = { expanded = true },
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = selectedMode,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
+                )
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "Select period mode",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            modes.forEach { mode ->
+                val isSelected = mode == selectedMode
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = mode,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else null,
+                    onClick = {
+                        expanded = false
+                        onModeSelected(mode)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun SearchAndFilterBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    isFilterActive: Boolean,
+    filterCount: Int = 0,
+    onFilterClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    focusRequester: FocusRequester? = null,
+    onClearClick: (() -> Unit)? = null
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = Dimens.SpacingLarge),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
+    ) {
+        Surface(
+            modifier = Modifier
+                .weight(1f)
+                .height(44.dp),
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            ) {
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(
+                            if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                            else Modifier
+                        ),
+                    singleLine = true,
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                        color = MaterialTheme.colorScheme.onSurface
+                    ),
+                    decorationBox = { innerTextField ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (query.isEmpty()) {
+                                Text(
+                                    text = placeholder,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            innerTextField()
+                        }
+                    }
+                )
+                if (query.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            if (onClearClick != null) onClearClick() else onQueryChange("")
+                        },
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear search",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Surface(
+            onClick = onFilterClick,
+            modifier = Modifier.height(44.dp),
+            shape = RoundedCornerShape(50),
+            color = if (isFilterActive) {
+                MaterialTheme.colorScheme.secondaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+            }
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = 18.dp)
+            ) {
+                BadgedBox(
+                    badge = {
+                        if (filterCount > 0) {
+                            Badge(containerColor = MaterialTheme.colorScheme.primary) {
+                                Text(
+                                    text = filterCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            }
+                        } else if (isFilterActive) {
+                            Badge(containerColor = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                ) {
+                    Text(
+                        text = "Filter",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isFilterActive) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                    )
+                }
+            }
+        }
     }
 }

@@ -32,6 +32,7 @@ import com.saik.expensemanager.data.model.CardSpendStatus
 import com.saik.expensemanager.data.model.CardSpendStatusRaw
 import java.util.concurrent.TimeUnit
 import kotlin.math.*
+import com.saik.expensemanager.ui.screens.AccountUtils
 
 enum class ViewMode { DAILY, WEEKLY, CALENDAR, MONTHLY, YEARLY, CYCLE }
 
@@ -128,11 +129,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _accountsCycleOffset = MutableStateFlow(0)
     val accountsCycleOffset = _accountsCycleOffset.asStateFlow()
 
-    private val _collapsedAccountIds = MutableStateFlow<Set<Long>>(emptySet())
-    val collapsedAccountIds = _collapsedAccountIds.asStateFlow()
+    private val _expandedAccountId = MutableStateFlow<Long?>(null)
+    val expandedAccountId = _expandedAccountId.asStateFlow()
 
-    private val _expandedAccountSections = MutableStateFlow<Set<String>>(emptySet())
+    private val _expandedAccountSections =
+        MutableStateFlow<Set<String>>(setOf("CREDIT_CARD", "WALLET"))
     val expandedAccountSections = _expandedAccountSections.asStateFlow()
+
+    private val _showAllInAccountSections = MutableStateFlow<Set<String>>(emptySet())
+    val showAllInAccountSections = _showAllInAccountSections.asStateFlow()
 
     private val _isThresholdAlertsExpanded = MutableStateFlow(false)
     val isThresholdAlertsExpanded = _isThresholdAlertsExpanded.asStateFlow()
@@ -206,21 +211,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .distinctUntilChanged()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-        pendingCardAlerts = repository.pendingCardAlertsRaw
-            .map { list ->
-                list.map { raw ->
-                    val feeEndMs = (Calendar.getInstance().apply { timeInMillis = raw.feeCycleStartDate; add(Calendar.YEAR, 1) }).timeInMillis
-                    val daysLeft = ((feeEndMs - System.currentTimeMillis()) / (24 * 60 * 60 * 1000)).toInt()
+        pendingCardAlerts = combine(allAccounts, allTransactions) { accounts, txs ->
+            val now = System.currentTimeMillis()
+            accounts.filter { acc ->
+                acc.isCreditCard && acc.trackFeeWaiver && acc.feeWaiverThreshold != null && acc.feeWaiverThreshold > 0 && acc.feeCycleStartDate != null && !acc.isClosed && acc.isActive
+            }.mapNotNull { account ->
+                val (feeStart, feeEndMs) = calculateCurrentFeeCycleRange(account.feeCycleStartDate!!, now)
+                val cardTxs = txs.filter { it.linkedAccountId == account.id || it.toAccountId == account.id }
+                val periodTxs = cardTxs.filter { it.dateTime in feeStart until feeEndMs }
+                val qualifyingExpenses = periodTxs.filter { isFeeWaiverQualifying(it, account.id) }.sumOf { it.amount }
+                val qualifyingRefunds = periodTxs.filter { isFeeWaiverRefund(it, account.id) }.sumOf { it.amount }
+                val currentSpend = maxOf(0.0, qualifyingExpenses - qualifyingRefunds)
+                val threshold = account.feeWaiverThreshold!!
+                
+                if (currentSpend < threshold) {
+                    val daysLeft = maxOf(0, ((feeEndMs - now) / (24 * 60 * 60 * 1000)).toInt())
                     CardSpendStatus(
-                        cardId = raw.cardId,
-                        cardName = raw.cardName,
-                        threshold = raw.threshold,
-                        currentSpend = raw.currentSpend,
-                        daysLeftInCycle = if (daysLeft >= 0) daysLeft else null
+                        cardId = account.id,
+                        cardName = account.name,
+                        threshold = threshold,
+                        currentSpend = currentSpend,
+                        daysLeftInCycle = daysLeft,
+                        cycleEndMs = feeEndMs
                     )
-                }.sortedWith(compareBy<CardSpendStatus> { it.daysLeftInCycle ?: Int.MAX_VALUE }
-                    .thenByDescending { it.threshold - it.currentSpend })
-            }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+                } else {
+                    null
+                }
+            }.sortedWith(compareBy<CardSpendStatus> { it.daysLeftInCycle ?: Int.MAX_VALUE }
+                .thenByDescending { it.threshold - it.currentSpend })
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
         // Automatically select the first budget book once available (only once)
         viewModelScope.launch {
@@ -260,13 +279,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleAccountExpansion(accountId: Long) {
-        val current = _collapsedAccountIds.value
-        _collapsedAccountIds.value = if (current.contains(accountId)) current - accountId else current + accountId
+        _expandedAccountId.value =
+            if (_expandedAccountId.value == accountId) null else accountId
+    }
+
+    fun setExpandedAccountId(accountId: Long?) {
+        _expandedAccountId.value = accountId
     }
 
     fun toggleAccountSectionExpansion(sectionType: String) {
-        val current = _expandedAccountSections.value
-        _expandedAccountSections.value = if (current.contains(sectionType)) current - sectionType else current + sectionType
+        _expandedAccountSections.update { current ->
+            if (current.contains(sectionType)) current - sectionType else current + sectionType
+        }
+    }
+
+    fun setAccountSectionExpanded(sectionType: String, expanded: Boolean) {
+        _expandedAccountSections.update { current ->
+            if (expanded) current + sectionType else current - sectionType
+        }
+    }
+
+    fun showAllInAccountSection(sectionType: String) {
+        _showAllInAccountSections.update { it + sectionType }
     }
 
     fun toggleThresholdAlertsExpansion() {
@@ -627,7 +661,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         toAccountId: Long? = null,
         subCategory: String? = null,
         linkedGiftCardId: Long? = null,
-        isCreditCardPayment: Boolean = false
+        isCreditCardPayment: Boolean = false,
+        note: String? = null
     ) {
         viewModelScope.launch {
             val finalBudgetBookId = if (type == "TRANSFER") {
@@ -647,7 +682,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     description = description,
                     toAccountId = toAccountId,
                     linkedGiftCardId = linkedGiftCardId,
-                    isCreditCardPayment = isCreditCardPayment
+                    isCreditCardPayment = isCreditCardPayment,
+                    note = note
                 )
             )
         }
@@ -716,6 +752,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteCategory(category: Category) {
         viewModelScope.launch {
+            if (category.parentId == null) {
+                allCategories.value
+                    .filter { it.parentId == category.id }
+                    .forEach { repository.deleteCategory(it) }
+            }
             repository.deleteCategory(category)
         }
     }
@@ -937,26 +978,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Immediately trigger generation for newly added template, including past occurrences if any
-            generateRepetitiveTransactions(fromDateMs = 0L)
-            
+            if (linkTransactionId == null) {
+                // New recurring series: preserve existing behavior.
+                generateRepetitiveTransactions(fromDateMs = 0L)
+            }
+// If linkTransactionId != null, the existing transaction is the first occurrence.
+// Do not backfill past occurrences.
+
             _isLoading.value = false
         }
     }
 
+    private fun startOfTomorrowMs(): Long = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+        add(Calendar.DAY_OF_YEAR, 1)
+    }.timeInMillis
+
     fun updateRepetitiveTransaction(rep: RepetitiveTransaction) {
         viewModelScope.launch {
             repository.updateRepetitiveTransaction(rep)
-            // Delete all future generated transactions for THIS recurring transaction 
-            // from today onward, so they get regenerated with the updated template values.
-            // Past transactions remain untouched and manually deleted past ones won't be recreated.
-            val todayStartOfDay = Calendar.getInstance().apply {
-                set(Calendar.HOUR_OF_DAY, 0)
-                set(Calendar.MINUTE, 0)
-                set(Calendar.SECOND, 0)
-                set(Calendar.MILLISECOND, 0)
-            }.timeInMillis
-            repository.deleteFutureGeneratedTransactionsForRep(rep.id, todayStartOfDay)
-            generateRepetitiveTransactions(fromDateMs = todayStartOfDay)
+            // Remove only strictly future pre-generated rows (if any).
+            // Keep today's and all historical generated transactions untouched.
+            repository.deleteFutureGeneratedTransactionsForRep(rep.id, startOfTomorrowMs())
+            _isLoading.value = false
+        }
+    }
+
+    fun updateRecurringTransactionFromOccurrence(
+        updatedTransaction: Transaction,
+        updatedTemplate: RepetitiveTransaction,
+        deleteTemplate: Boolean = false
+    ) {
+        viewModelScope.launch {
+            repository.updateTransaction(updatedTransaction)
+            repository.deleteFutureGeneratedTransactionsForRep(
+                updatedTemplate.id,
+                startOfTomorrowMs()
+            )
+            if (deleteTemplate) {
+                repository.deleteRepetitiveTransaction(updatedTemplate)
+            } else {
+                repository.updateRepetitiveTransaction(updatedTemplate)
+            }
+            _isLoading.value = false
+        }
+    }
+
+    fun createRecurringFromExistingTransaction(
+        transaction: Transaction,
+        template: RepetitiveTransaction
+    ) {
+        viewModelScope.launch {
+            val repId = repository.insertRepetitiveTransaction(template)
+            repository.updateTransaction(
+                transaction.copy(
+                    repetitiveId = repId,
+                    repetitiveOccurrenceDate = transaction.dateTime,
+                    isGeneratedFromRecurrence = false
+                )
+            )
+            // Do not backfill past occurrences.
             _isLoading.value = false
         }
     }
@@ -1672,7 +1756,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!matchesAccount) return@filter false
             
             // Category Filter
-            val matchesCategory = categoryNames.isEmpty() || categoryNames.contains(tx.category)
+            val matchesCategory = tx.matchesCategoryFilter(categoryNames)
             if (!matchesCategory) return@filter false
 
             // Transaction Type Filter
@@ -1689,7 +1773,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 // Score each transaction: 1.0 = exact substring match, < 1.0 = fuzzy
                 prefiltered.map { tx ->
-                    tx to FuzzySearch.similarity(query, "${tx.description} ${tx.category}")
+                    tx to FuzzySearch.similarity(query, "${tx.description} ${tx.category} ${tx.subCategory.orEmpty()} ${tx.note.orEmpty()}")
                 }
                 .filter { (_, score) ->
                     score >= FuzzySearch.DEFAULT_THRESHOLD
@@ -1934,8 +2018,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var daysRemaining = 0
         
         if (account.trackFeeWaiver && account.feeCycleStartDate != null && account.feeWaiverThreshold != null) {
-            val feeStart = account.feeCycleStartDate!!
-            val feeEndMs = (Calendar.getInstance().apply { timeInMillis = feeStart; add(Calendar.YEAR, 1) }).timeInMillis
+            val (feeStart, feeEndMs) = calculateCurrentFeeCycleRange(account.feeCycleStartDate!!)
             
             val periodTxs = cardTxs.filter { it.dateTime in feeStart until feeEndMs }
             val qualifyingExpenses = periodTxs.filter { isFeeWaiverQualifying(it, account.id) }.sumOf { it.amount }
@@ -1944,7 +2027,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             yearlyEligibleSpend = maxOf(0.0, qualifyingExpenses - qualifyingRefunds)
             isFeeThresholdReached = yearlyEligibleSpend >= account.feeWaiverThreshold!!
             
-            daysRemaining = ((feeEndMs - System.currentTimeMillis()) / (24 * 60 * 60 * 1000)).toInt()
+            daysRemaining = maxOf(0, ((feeEndMs - System.currentTimeMillis()) / (24 * 60 * 60 * 1000)).toInt())
         }
 
         val lastPayment = summaryTxs.filter { it.toAccountId == account.id && it.type == "TRANSFER" && it.isCreditCardPayment }
@@ -1991,35 +2074,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Account balance calculation for all accounts
     // Optimized balance calculation: One pass over transactions instead of N
+    // Account balance calculation for all accounts
+    // Uses shared pure calculator so unit tests and UI share the same logic
     val accountBalances: StateFlow<Map<Long, Double>> = combine(allTransactions, allAccounts, allGiftCards) { txs, accs, giftCards ->
-        // Start with initial balance for each account
-        val balances = accs.associate { it.id to it.initialBalance }.toMutableMap()
-
-        txs.forEach { tx ->
-            val amount = tx.amount
-            // Update source account
-            balances[tx.linkedAccountId] = (balances[tx.linkedAccountId] ?: 0.0) + when (tx.type) {
-                "INCOME" -> amount
-                "EXPENSE", "TRANSFER" -> -amount
-                else -> 0.0
-            }
-            // Update destination account for transfers
-            if (tx.type == "TRANSFER" && tx.toAccountId != null) {
-                balances[tx.toAccountId!!] = (balances[tx.toAccountId!!] ?: 0.0) + amount
-            }
-        }
-        
-        // For GIFT_CARD accounts, the balance is the sum of unused and non-expired gift cards
-        accs.forEach { acc ->
-            if (acc.type == "GIFT_CARD") {
-                val unusedValue = giftCards.filter { it.linkedAccountId == acc.id && !it.isUsed && !it.isExpired() }.sumOf { it.amount }
-                balances[acc.id] = unusedValue
-            }
-        }
-
-        balances
+        AccountUtils.calculateAccountBalances(accs, txs, giftCards)
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
     fun getAccountBalanceFlow(accountId: Long): Flow<Double> = accountBalances.map { it[accountId] ?: 0.0 }
 
     /**
@@ -2569,6 +2628,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                tx.type == "INCOME" && 
                (tx.category == "Refund" || tx.category == "Refunds")
     }
+}
+
+/**
+ * Calculates the active 1-year annual fee cycle range [startMs, endMs) for a credit card,
+ * automatically rolling over every year based on the card's original fee cycle start date.
+ */
+fun calculateCurrentFeeCycleRange(feeCycleStartDate: Long, nowMs: Long = System.currentTimeMillis()): Pair<Long, Long> {
+    val anchorCal = Calendar.getInstance().apply { timeInMillis = feeCycleStartDate }
+    
+    val startYear = anchorCal.get(Calendar.YEAR)
+    val month = anchorCal.get(Calendar.MONTH)
+    val day = anchorCal.get(Calendar.DAY_OF_MONTH)
+    val hour = anchorCal.get(Calendar.HOUR_OF_DAY)
+    val minute = anchorCal.get(Calendar.MINUTE)
+    val second = anchorCal.get(Calendar.SECOND)
+    val millisecond = anchorCal.get(Calendar.MILLISECOND)
+
+    val currentCal = Calendar.getInstance().apply {
+        set(Calendar.YEAR, startYear)
+        set(Calendar.MONTH, month)
+        set(Calendar.DAY_OF_MONTH, day)
+        set(Calendar.HOUR_OF_DAY, hour)
+        set(Calendar.MINUTE, minute)
+        set(Calendar.SECOND, second)
+        set(Calendar.MILLISECOND, millisecond)
+    }
+
+    val nextCal = (currentCal.clone() as Calendar).apply { add(Calendar.YEAR, 1) }
+
+    if (nowMs >= currentCal.timeInMillis) {
+        while (nowMs >= nextCal.timeInMillis) {
+            currentCal.add(Calendar.YEAR, 1)
+            nextCal.add(Calendar.YEAR, 1)
+        }
+    } else {
+        while (nowMs < currentCal.timeInMillis) {
+            currentCal.add(Calendar.YEAR, -1)
+            nextCal.add(Calendar.YEAR, -1)
+        }
+    }
+
+    return Pair(currentCal.timeInMillis, nextCal.timeInMillis)
 }
 
 // Data holder classes

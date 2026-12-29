@@ -42,3 +42,13 @@ val PurpleSurface = Color(0xFFFFFBFF)
 val PurpleDarkBackground = Color(0xFF201625)
 val PurpleDarkSurface = Color(0xFF2B1F31)
 
+
+// Accounts semantic colors
+val DuesDark = Color(0xFFFFA49C)
+val PositiveDark = Color(0xFF8FDC97)
+val SecondaryTextDark = Color(0xFFCDBCB0)
+
+// Light-theme contrast-safe equivalents (4.5:1 on light surfaces)
+val DuesLight = Color(0xFFB3261E)
+val PositiveLight = Color(0xFF1B6E2A)
+val SecondaryTextLight = Color(0xFF5D5148)
