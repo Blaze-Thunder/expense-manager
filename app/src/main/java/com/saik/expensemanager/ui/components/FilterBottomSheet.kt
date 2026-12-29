@@ -1,11 +1,20 @@
 package com.saik.expensemanager.ui.components
 
-import androidx.compose.animation.*
-import androidx.compose.foundation.*
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -32,18 +41,11 @@ import com.saik.expensemanager.ui.screens.AccountUtils
 import com.saik.expensemanager.ui.screens.CategoryUtils
 import com.saik.expensemanager.ui.viewmodel.MainViewModel
 import com.saik.expensemanager.ui.viewmodel.ViewMode
-import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Calendar
+import java.util.Locale
 
 private const val TAB_CATEGORIES = "CATEGORIES"
 private const val TAB_ACCOUNTS = "ACCOUNTS"
-
-private const val PRESET_THIS_MONTH = "THIS_MONTH"
-private const val PRESET_LAST_MONTH = "LAST_MONTH"
-private const val PRESET_THREE_MONTHS = "THREE_MONTHS"
-private const val PRESET_THIS_YEAR = "THIS_YEAR"
-private const val PRESET_ALL_TIME = "ALL_TIME"
-private const val PRESET_CUSTOM = "CUSTOM"
 
 private val PredefinedAccountTypes = listOf("CASH", "WALLET", "BANK", "CREDIT_CARD", "GIFT_CARD")
 
@@ -81,65 +83,16 @@ private val SetStringSaver = listSaver<Set<String>, String>(
     restore = { it.toSet() }
 )
 
-private val DateRangeSaver = listSaver<Pair<Long, Long>?, Long>(
-    save = { range -> if (range == null) emptyList() else listOf(range.first, range.second) },
-    restore = { list -> if (list.size == 2) list[0] to list[1] else null }
-)
-
-private fun monthRange(monthOffset: Int): Pair<Long, Long> {
-    val startCal = Calendar.getInstance().apply {
-        set(Calendar.DAY_OF_MONTH, 1)
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-        add(Calendar.MONTH, monthOffset)
-    }
-    val endCal = (startCal.clone() as Calendar).apply {
-        add(Calendar.MONTH, 1)
-        add(Calendar.MILLISECOND, -1)
-    }
-    return startCal.timeInMillis to endCal.timeInMillis
-}
-
-private fun computeDatePresets(): Map<String, Pair<Long, Long>> {
-    val thisMonth = monthRange(0)
-    val lastMonth = monthRange(-1)
-    val threeMonths = monthRange(-2).first to thisMonth.second
-
-    val yearStart = Calendar.getInstance().apply {
-        set(Calendar.MONTH, 0)
-        set(Calendar.DAY_OF_MONTH, 1)
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-    }
-    val yearEnd = (yearStart.clone() as Calendar).apply {
-        add(Calendar.YEAR, 1)
-        add(Calendar.MILLISECOND, -1)
-    }
-
-    return mapOf(
-        PRESET_THIS_MONTH to thisMonth,
-        PRESET_LAST_MONTH to lastMonth,
-        PRESET_THREE_MONTHS to threeMonths,
-        PRESET_THIS_YEAR to (yearStart.timeInMillis to yearEnd.timeInMillis)
-    )
-}
-
-private fun formatDateRange(range: Pair<Long, Long>): String {
-    val sdf = SimpleDateFormat("d MMM", Locale.US)
-    return "${sdf.format(Date(range.first))} – ${sdf.format(Date(range.second))}"
-}
-
 private fun allowedCategoryTypes(isStats: Boolean, selectedTypes: Set<String>): Set<String> {
     val effective = if (isStats && selectedTypes.isEmpty()) setOf("EXPENSE") else selectedTypes
     if (effective.isEmpty()) return setOf("EXPENSE", "INCOME")
     return effective.filter { it == "EXPENSE" || it == "INCOME" }.toSet()
 }
 
-private fun buildCategoryNodes(categories: List<Category>, allowedTypes: Set<String>): List<CategoryNode> {
+private fun buildCategoryNodes(
+    categories: List<Category>,
+    allowedTypes: Set<String>
+): List<CategoryNode> {
     if (allowedTypes.isEmpty()) return emptyList()
     val typeCats = categories.filter { it.type in allowedTypes }
     val parents = typeCats.filter { it.parentId == null }.distinctBy { it.name }
@@ -165,12 +118,15 @@ private fun validCategoryKeys(nodes: List<CategoryNode>): Set<String> {
     return keys
 }
 
-private fun pruneCategoryKeys(selected: Set<String>, nodes: List<CategoryNode>): Set<String> {
-    val valid = validCategoryKeys(nodes)
-    return selected.intersect(valid)
-}
+private fun pruneCategoryKeys(
+    selected: Set<String>,
+    nodes: List<CategoryNode>
+): Set<String> = selected.intersect(validCategoryKeys(nodes))
 
-private fun buildAccountGroups(accounts: List<Account>, query: String): List<AccountFilterGroup> {
+private fun buildAccountGroups(
+    accounts: List<Account>,
+    query: String
+): List<AccountFilterGroup> {
     val byType = accounts.groupBy { it.type }
     val types = (PredefinedAccountTypes + byType.keys.filter { it !in PredefinedAccountTypes }.sorted())
         .filter { byType.containsKey(it) }
@@ -179,98 +135,110 @@ private fun buildAccountGroups(accounts: List<Account>, query: String): List<Acc
     return types.mapNotNull { type ->
         val title = AccountTypeTitles[type] ?: AccountUtils.formatAccountType(type)
         val sorted = (byType[type] ?: emptyList())
-            .sortedWith(compareBy<Account> { it.displayOrder }.thenBy { it.name.lowercase(Locale.getDefault()) })
+            .sortedWith(
+                compareBy<Account> { it.displayOrder }
+                    .thenBy { it.name.lowercase(Locale.getDefault()) }
+            )
         val filtered = if (q.isEmpty()) {
             sorted
         } else {
             val groupMatches = title.contains(q, ignoreCase = true)
             sorted.filter { groupMatches || it.name.contains(q, ignoreCase = true) }
         }
-        if (filtered.isEmpty()) null else AccountFilterGroup(key = type, title = title, accounts = filtered)
+        if (filtered.isEmpty()) null else AccountFilterGroup(
+            key = type,
+            title = title,
+            accounts = filtered
+        )
     }
 }
 
-private fun transactionsBaseRange(cal: Calendar, mode: ViewMode): Pair<Long, Long> {
+private fun monthRange(cal: Calendar): Pair<Long, Long> {
     val start = (cal.clone() as Calendar).apply {
+        set(Calendar.DAY_OF_MONTH, 1)
         set(Calendar.HOUR_OF_DAY, 0)
         set(Calendar.MINUTE, 0)
         set(Calendar.SECOND, 0)
         set(Calendar.MILLISECOND, 0)
     }
-    return when (mode) {
-        ViewMode.DAILY, ViewMode.MONTHLY, ViewMode.CYCLE -> {
-            start.set(Calendar.DAY_OF_MONTH, 1)
-            val end = (start.clone() as Calendar).apply {
-                add(Calendar.MONTH, 1)
-                add(Calendar.MILLISECOND, -1)
-            }
-            start.timeInMillis to end.timeInMillis
-        }
-        ViewMode.WEEKLY -> {
-            start.set(Calendar.DAY_OF_WEEK, start.firstDayOfWeek)
-            val end = (start.clone() as Calendar).apply {
-                add(Calendar.DATE, 7)
-                add(Calendar.MILLISECOND, -1)
-            }
-            start.timeInMillis to end.timeInMillis
-        }
-        ViewMode.YEARLY -> {
-            start.set(Calendar.DAY_OF_YEAR, 1)
-            val end = (start.clone() as Calendar).apply {
-                add(Calendar.YEAR, 1)
-                add(Calendar.MILLISECOND, -1)
-            }
-            start.timeInMillis to end.timeInMillis
-        }
-        ViewMode.CALENDAR -> {
-            start.set(Calendar.DAY_OF_MONTH, 1)
-            val offset = (start.get(Calendar.DAY_OF_WEEK) - start.firstDayOfWeek + 7) % 7
-            start.add(Calendar.DAY_OF_MONTH, -offset)
-            val end = (start.clone() as Calendar).apply {
-                add(Calendar.DAY_OF_MONTH, 42)
-                add(Calendar.MILLISECOND, -1)
-            }
-            start.timeInMillis to end.timeInMillis
-        }
+    val end = (start.clone() as Calendar).apply {
+        add(Calendar.MONTH, 1)
+        add(Calendar.MILLISECOND, -1)
     }
+    return start.timeInMillis to end.timeInMillis
 }
 
-private fun statsBaseRange(cal: Calendar, mode: Int): Pair<Long, Long>? {
+private fun weekRange(cal: Calendar): Pair<Long, Long> {
     val start = (cal.clone() as Calendar).apply {
+        set(Calendar.DAY_OF_WEEK, firstDayOfWeek)
         set(Calendar.HOUR_OF_DAY, 0)
         set(Calendar.MINUTE, 0)
         set(Calendar.SECOND, 0)
         set(Calendar.MILLISECOND, 0)
     }
+    val end = (start.clone() as Calendar).apply {
+        add(Calendar.DATE, 7)
+        add(Calendar.MILLISECOND, -1)
+    }
+    return start.timeInMillis to end.timeInMillis
+}
+
+private fun yearRange(cal: Calendar): Pair<Long, Long> {
+    val start = (cal.clone() as Calendar).apply {
+        set(Calendar.DAY_OF_YEAR, 1)
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val end = (start.clone() as Calendar).apply {
+        add(Calendar.YEAR, 1)
+        add(Calendar.MILLISECOND, -1)
+    }
+    return start.timeInMillis to end.timeInMillis
+}
+
+private fun calendarGridRange(cal: Calendar): Pair<Long, Long> {
+    val start = (cal.clone() as Calendar).apply {
+        set(Calendar.DAY_OF_MONTH, 1)
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val offset = (start.get(Calendar.DAY_OF_WEEK) - start.firstDayOfWeek + 7) % 7
+    start.add(Calendar.DAY_OF_MONTH, -offset)
+    val end = (start.clone() as Calendar).apply {
+        add(Calendar.DAY_OF_MONTH, 42)
+        add(Calendar.MILLISECOND, -1)
+    }
+    return start.timeInMillis to end.timeInMillis
+}
+
+private fun transactionsPeriodRange(
+    cal: Calendar,
+    mode: ViewMode,
+    customRange: Pair<Long, Long>?
+): Pair<Long, Long>? {
+    if (customRange != null) return customRange
     return when (mode) {
-        0 -> {
-            start.set(Calendar.DAY_OF_WEEK, start.firstDayOfWeek)
-            val end = (start.clone() as Calendar).apply {
-                add(Calendar.DATE, 6)
-                set(Calendar.HOUR_OF_DAY, 23)
-                set(Calendar.MINUTE, 59)
-                set(Calendar.SECOND, 59)
-                set(Calendar.MILLISECOND, 999)
-            }
-            start.timeInMillis to end.timeInMillis
-        }
-        1 -> {
-            start.set(Calendar.DAY_OF_MONTH, 1)
-            val end = (start.clone() as Calendar).apply {
-                add(Calendar.MONTH, 1)
-                add(Calendar.MILLISECOND, -1)
-            }
-            start.timeInMillis to end.timeInMillis
-        }
-        2 -> {
-            start.set(Calendar.DAY_OF_YEAR, 1)
-            val end = (start.clone() as Calendar).apply {
-                add(Calendar.YEAR, 1)
-                add(Calendar.MILLISECOND, -1)
-            }
-            start.timeInMillis to end.timeInMillis
-        }
-        3 -> null
+        ViewMode.DAILY, ViewMode.CYCLE -> monthRange(cal)
+        ViewMode.WEEKLY -> weekRange(cal)
+        ViewMode.CALENDAR -> calendarGridRange(cal)
+        ViewMode.MONTHLY, ViewMode.YEARLY -> yearRange(cal)
+    }
+}
+
+private fun statsPeriodRange(
+    cal: Calendar,
+    mode: Int,
+    customRange: Pair<Long, Long>?
+): Pair<Long, Long>? {
+    if (customRange != null) return customRange
+    return when (mode) {
+        0 -> weekRange(cal)
+        1 -> monthRange(cal)
+        2 -> yearRange(cal)
         else -> null
     }
 }
@@ -279,22 +247,30 @@ private fun countMatchingTransactions(
     allTransactions: List<Transaction>,
     activeBookId: Long?,
     isStats: Boolean,
-    baseRange: Pair<Long, Long>?,
     dateRange: Pair<Long, Long>?,
     effectiveTypes: Set<String>,
     selectedCategoryNames: Set<String>,
     selectedAccountIds: Set<Long>
 ): Int {
     if (isStats && activeBookId == null) return 0
-    val range = dateRange ?: baseRange
+
     return allTransactions.count { tx ->
         if (isStats && tx.isBalanceCorrection) return@count false
-        if (activeBookId != null && tx.linkedBudgetBookId != activeBookId && tx.linkedBudgetBookId != -1L) {
+        if (activeBookId != null &&
+            tx.linkedBudgetBookId != activeBookId &&
+            tx.linkedBudgetBookId != -1L
+        ) {
             return@count false
         }
-        if (range != null && tx.dateTime !in range.first..range.second) return@count false
-        if (effectiveTypes.isNotEmpty() && !effectiveTypes.contains(tx.type)) return@count false
-        if (selectedCategoryNames.isNotEmpty() && !tx.matchesCategoryFilter(selectedCategoryNames)) {
+        if (dateRange != null && tx.dateTime !in dateRange.first..dateRange.second) {
+            return@count false
+        }
+        if (effectiveTypes.isNotEmpty() && !effectiveTypes.contains(tx.type)) {
+            return@count false
+        }
+        if (selectedCategoryNames.isNotEmpty() &&
+            !tx.matchesCategoryFilter(selectedCategoryNames)
+        ) {
             return@count false
         }
         if (selectedAccountIds.isNotEmpty()) {
@@ -317,41 +293,41 @@ fun FilterBottomSheet(
     val categories by viewModel.allCategories.collectAsState()
     val allTransactions by viewModel.allTransactions.collectAsState()
     val activeBook by viewModel.activeBudgetBook.collectAsState()
+
     val transactionsCal by viewModel.transactionsCalendar.collectAsState()
     val statsCal by viewModel.statsCalendar.collectAsState()
     val transactionsViewMode by viewModel.viewMode.collectAsState()
     val statsViewMode by viewModel.statsViewMode.collectAsState()
+    val transactionsCustomRange by viewModel.transactionsCustomRange.collectAsState()
+    val statsCustomRange by viewModel.statsCustomRange.collectAsState()
 
-    val filterDateRange by (if (isStats) viewModel.statsFilterDateRange else viewModel.filterDateRange).collectAsState()
     val filterAccountIds by (if (isStats) viewModel.statsFilterAccountIds else viewModel.filterAccountIds).collectAsState()
     val filterCategoryNames by (if (isStats) viewModel.statsFilterCategoryNames else viewModel.filterCategoryNames).collectAsState()
     val filterTransactionTypes by (if (isStats) viewModel.statsFilterTransactionTypes else viewModel.filterTransactionTypes).collectAsState()
 
-    val initialTypes = if (isStats && filterTransactionTypes.isEmpty()) setOf("EXPENSE") else filterTransactionTypes
+    val initialTypes = remember(isStats, filterTransactionTypes) {
+        if (isStats && filterTransactionTypes.isEmpty()) setOf("EXPENSE") else filterTransactionTypes
+    }
 
-    var tempDateRange by rememberSaveable(stateSaver = DateRangeSaver) { mutableStateOf(filterDateRange) }
-    var tempAccountIds by rememberSaveable(stateSaver = SetLongSaver) { mutableStateOf(filterAccountIds) }
-    var tempCategoryNames by rememberSaveable(stateSaver = SetStringSaver) { mutableStateOf(filterCategoryNames) }
-    var tempTransactionTypes by rememberSaveable(stateSaver = SetStringSaver) { mutableStateOf(initialTypes) }
+    var tempAccountIds by rememberSaveable(stateSaver = SetLongSaver) {
+        mutableStateOf(filterAccountIds)
+    }
+    var tempCategoryNames by rememberSaveable(stateSaver = SetStringSaver) {
+        mutableStateOf(filterCategoryNames)
+    }
+    var tempTransactionTypes by rememberSaveable(stateSaver = SetStringSaver) {
+        mutableStateOf(initialTypes)
+    }
 
     var activeTab by rememberSaveable { mutableStateOf(TAB_CATEGORIES) }
     var categorySearch by rememberSaveable { mutableStateOf("") }
     var accountSearch by rememberSaveable { mutableStateOf("") }
     var openedParentId by rememberSaveable { mutableStateOf(-1L) }
-    var showDateRangePicker by rememberSaveable { mutableStateOf(false) }
-
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val presets = remember { computeDatePresets() }
-
-    val selectedDateKey = remember(tempDateRange, presets) {
-        when {
-            tempDateRange == null -> PRESET_ALL_TIME
-            else -> presets.entries.firstOrNull { it.value == tempDateRange }?.key ?: PRESET_CUSTOM
-        }
-    }
 
     val allowedTypes = allowedCategoryTypes(isStats, tempTransactionTypes)
-    val categoryNodes = remember(categories, allowedTypes) { buildCategoryNodes(categories, allowedTypes) }
+    val categoryNodes = remember(categories, allowedTypes) {
+        buildCategoryNodes(categories, allowedTypes)
+    }
     val activeCategoryNames = remember(tempCategoryNames, categoryNodes) {
         pruneCategoryKeys(tempCategoryNames, categoryNodes)
     }
@@ -364,8 +340,8 @@ fun FilterBottomSheet(
         }
     }
 
-    val effectiveDraftTypes = if (isStats) {
-        if (tempTransactionTypes.isEmpty()) setOf("EXPENSE") else tempTransactionTypes
+    val effectiveDraftTypes = if (isStats && tempTransactionTypes.isEmpty()) {
+        setOf("EXPENSE")
     } else {
         tempTransactionTypes
     }
@@ -376,8 +352,7 @@ fun FilterBottomSheet(
         tempTransactionTypes.isNotEmpty()
     }
 
-    val filterCount = (if (tempDateRange != null) 1 else 0) +
-            (if (typeSectionActive) 1 else 0) +
+    val filterCount = (if (typeSectionActive) 1 else 0) +
             (if (activeCategoryNames.isNotEmpty()) 1 else 0) +
             (if (tempAccountIds.isNotEmpty()) 1 else 0)
 
@@ -385,11 +360,16 @@ fun FilterBottomSheet(
         isStats,
         transactionsCal.timeInMillis,
         transactionsViewMode,
+        transactionsCustomRange,
         statsCal.timeInMillis,
-        statsViewMode
+        statsViewMode,
+        statsCustomRange
     ) {
-        if (isStats) statsBaseRange(statsCal, statsViewMode)
-        else transactionsBaseRange(transactionsCal, transactionsViewMode)
+        if (isStats) {
+            statsPeriodRange(statsCal, statsViewMode, statsCustomRange)
+        } else {
+            transactionsPeriodRange(transactionsCal, transactionsViewMode, transactionsCustomRange)
+        }
     }
 
     val matchingCount = remember(
@@ -397,7 +377,6 @@ fun FilterBottomSheet(
         activeBook?.id,
         isStats,
         baseRange,
-        tempDateRange,
         effectiveDraftTypes,
         activeCategoryNames,
         tempAccountIds
@@ -406,8 +385,7 @@ fun FilterBottomSheet(
             allTransactions = allTransactions,
             activeBookId = activeBook?.id,
             isStats = isStats,
-            baseRange = baseRange,
-            dateRange = tempDateRange,
+            dateRange = baseRange,
             effectiveTypes = effectiveDraftTypes,
             selectedCategoryNames = activeCategoryNames,
             selectedAccountIds = tempAccountIds
@@ -436,7 +414,6 @@ fun FilterBottomSheet(
     }
 
     val clearAll: () -> Unit = {
-        tempDateRange = null
         tempAccountIds = emptySet()
         tempCategoryNames = emptySet()
         tempTransactionTypes = if (isStats) setOf("EXPENSE") else emptySet()
@@ -444,6 +421,8 @@ fun FilterBottomSheet(
         accountSearch = ""
         openedParentId = -1L
     }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -474,51 +453,6 @@ fun FilterBottomSheet(
                 }
             }
 
-            // Date row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val dateChips = listOf(
-                    PRESET_THIS_MONTH to "This month",
-                    PRESET_LAST_MONTH to "Last month",
-                    PRESET_THREE_MONTHS to "3 months",
-                    PRESET_THIS_YEAR to "This year",
-                    PRESET_ALL_TIME to "All time"
-                )
-                dateChips.forEach { (key, label) ->
-                    FilterChip(
-                        selected = selectedDateKey == key,
-                        onClick = {
-                            tempDateRange = if (key == PRESET_ALL_TIME) null else presets[key]
-                        },
-                        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = if (selectedDateKey == key) {
-                            { Icon(Icons.Default.Check, null, modifier = Modifier.size(16.dp)) }
-                        } else null
-                    )
-                }
-                val customLabel = if (selectedDateKey == PRESET_CUSTOM && tempDateRange != null) {
-                    formatDateRange(tempDateRange!!)
-                } else {
-                    "Custom"
-                }
-                FilterChip(
-                    selected = selectedDateKey == PRESET_CUSTOM,
-                    onClick = { showDateRangePicker = true },
-                    label = { Text(customLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    leadingIcon = if (selectedDateKey == PRESET_CUSTOM) {
-                        { Icon(Icons.Default.DateRange, null, modifier = Modifier.size(16.dp)) }
-                    } else null
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
             // Type row
             Row(
                 modifier = Modifier
@@ -538,10 +472,24 @@ fun FilterBottomSheet(
                     FilterChip(
                         selected = selected,
                         onClick = {
-                            val newSet = if (selected) tempTransactionTypes - code else tempTransactionTypes + code
-                            tempTransactionTypes = if (isStats && newSet.isEmpty()) setOf("EXPENSE") else newSet
+                            val newSet = if (selected) {
+                                tempTransactionTypes - code
+                            } else {
+                                tempTransactionTypes + code
+                            }
+                            tempTransactionTypes = if (isStats && newSet.isEmpty()) {
+                                setOf("EXPENSE")
+                            } else {
+                                newSet
+                            }
                         },
-                        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        label = {
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         leadingIcon = if (selected) {
                             { Icon(Icons.Default.Check, null, modifier = Modifier.size(16.dp)) }
                         } else null
@@ -552,9 +500,7 @@ fun FilterBottomSheet(
             Spacer(modifier = Modifier.height(8.dp))
 
             // Tabs
-            TabRow(
-                selectedTabIndex = if (activeTab == TAB_CATEGORIES) 0 else 1
-            ) {
+            TabRow(selectedTabIndex = if (activeTab == TAB_CATEGORIES) 0 else 1) {
                 Tab(
                     selected = activeTab == TAB_CATEGORIES,
                     onClick = { activeTab = TAB_CATEGORIES },
@@ -579,7 +525,11 @@ fun FilterBottomSheet(
                     onValueChange = {
                         if (activeTab == TAB_CATEGORIES) categorySearch = it else accountSearch = it
                     },
-                    placeholder = if (activeTab == TAB_CATEGORIES) "Search categories..." else "Search accounts..."
+                    placeholder = if (activeTab == TAB_CATEGORIES) {
+                        "Search categories..."
+                    } else {
+                        "Search accounts..."
+                    }
                 )
             }
 
@@ -660,15 +610,22 @@ fun FilterBottomSheet(
                             "Show $matchingCount transaction${if (matchingCount == 1) "" else "s"}"
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (matchingCount == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (matchingCount == 0) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         textAlign = TextAlign.Center
                     )
+
                     Button(
                         onClick = {
                             val finalCategories = activeCategoryNames
                             val finalTypes = if (isStats) {
-                                if (tempTransactionTypes.isEmpty() || tempTransactionTypes == setOf("EXPENSE")) {
+                                if (tempTransactionTypes.isEmpty() ||
+                                    tempTransactionTypes == setOf("EXPENSE")
+                                ) {
                                     emptySet()
                                 } else {
                                     tempTransactionTypes
@@ -676,13 +633,12 @@ fun FilterBottomSheet(
                             } else {
                                 tempTransactionTypes
                             }
+
                             if (isStats) {
-                                viewModel.setStatsFilterDateRange(tempDateRange)
                                 viewModel.setStatsFilterAccounts(tempAccountIds)
                                 viewModel.setStatsFilterCategories(finalCategories)
                                 viewModel.setStatsFilterTransactionTypes(finalTypes)
                             } else {
-                                viewModel.setFilterDateRange(tempDateRange)
                                 viewModel.setFilterAccounts(tempAccountIds)
                                 viewModel.setFilterCategories(finalCategories)
                                 viewModel.setFilterTransactionTypes(finalTypes)
@@ -711,34 +667,6 @@ fun FilterBottomSheet(
             }
         }
     }
-
-    if (showDateRangePicker) {
-        val dateRangePickerState = rememberDateRangePickerState(
-            initialSelectedStartDateMillis = tempDateRange?.first,
-            initialSelectedEndDateMillis = tempDateRange?.second
-        )
-        DatePickerDialog(
-            onDismissRequest = { showDateRangePicker = false },
-            confirmButton = {
-                TextButton(onClick = {
-                    val start = dateRangePickerState.selectedStartDateMillis
-                    val end = dateRangePickerState.selectedEndDateMillis
-                    if (start != null) {
-                        tempDateRange = start to (end ?: start)
-                    }
-                    showDateRangePicker = false
-                }) { Text("OK") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDateRangePicker = false }) { Text("Cancel") }
-            }
-        ) {
-            DateRangePicker(
-                state = dateRangePickerState,
-                modifier = Modifier.weight(1f)
-            )
-        }
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -762,7 +690,11 @@ private fun CategoryGrid(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 TextButton(onClick = onBackToParents) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("All categories")
                 }
@@ -804,6 +736,15 @@ private fun CategoryGrid(
                 }
             }
         } else {
+            if (nodes.isEmpty()) {
+                Text(
+                    text = "No categories available for this selection",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 16.dp)
+                )
+                return
+            }
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                 val tileWidth = (maxWidth - 24.dp) / 4
                 FlowRow(
@@ -820,8 +761,11 @@ private fun CategoryGrid(
                             count = node.children.size,
                             isSelected = isSelected,
                             onClick = {
-                                if (node.children.isNotEmpty()) onOpenParent(node.parent.id)
-                                else onToggleParent(node.parent)
+                                if (node.children.isNotEmpty()) {
+                                    onOpenParent(node.parent.id)
+                                } else {
+                                    onToggleParent(node.parent)
+                                }
                             },
                             modifier = Modifier.width(tileWidth)
                         )
@@ -889,6 +833,7 @@ private fun CategorySearchResults(
                             modifier = Modifier.width(tileWidth)
                         )
                     }
+
                     is CategorySearchItem.Child -> {
                         val key = "${item.parent.name}/${item.child.name}"
                         CategoryGridTile(
@@ -921,10 +866,18 @@ private fun CategoryGridTile(
         onClick = onClick,
         modifier = modifier.heightIn(min = 88.dp),
         shape = RoundedCornerShape(14.dp),
-        color = if (isSelected) catColor.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+        color = if (isSelected) {
+            catColor.copy(alpha = 0.22f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        },
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 0.5.dp,
-            color = if (isSelected) catColor else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+            color = if (isSelected) {
+                catColor
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+            }
         )
     ) {
         Column(
@@ -976,7 +929,9 @@ private fun AccountsFilterTab(
     onSelectAll: (List<Long>) -> Unit,
     onClear: (List<Long>) -> Unit
 ) {
-    val groups = remember(accounts, searchQuery) { buildAccountGroups(accounts, searchQuery) }
+    val groups = remember(accounts, searchQuery) {
+        buildAccountGroups(accounts, searchQuery)
+    }
 
     if (groups.isEmpty()) {
         Text(
@@ -1078,10 +1033,15 @@ private fun SelectedFilterChipsRow(
                     )
                 },
                 trailingIcon = {
-                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
                 }
             )
         }
+
         accountIds.forEach { id ->
             val name = accounts.find { it.id == id }?.name ?: "Account"
             InputChip(
@@ -1096,7 +1056,11 @@ private fun SelectedFilterChipsRow(
                     )
                 },
                 trailingIcon = {
-                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
                 }
             )
         }
@@ -1109,7 +1073,9 @@ private fun CategoryFilterIconBadge(
     size: Dp
 ) {
     val catColor = Color(category.color)
-    val isEmoji = category.iconName.isNotEmpty() && !CategoryUtils.iconList.contains(category.iconName)
+    val isEmoji = category.iconName.isNotEmpty() &&
+            !CategoryUtils.iconList.contains(category.iconName)
+
     Box(
         modifier = Modifier
             .size(size)
@@ -1172,7 +1138,11 @@ fun CollapsibleSection(
                 }
             }
             Icon(
-                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                imageVector = if (isExpanded) {
+                    Icons.Default.ExpandLess
+                } else {
+                    Icons.Default.ExpandMore
+                },
                 contentDescription = if (isExpanded) "Collapse" else "Expand",
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1184,7 +1154,9 @@ fun CollapsibleSection(
         ) {
             content()
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        HorizontalDivider(
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+        )
     }
 }
 
@@ -1205,14 +1177,21 @@ fun FilterSearchField(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 8.dp)
         ) {
-            Icon(Icons.Default.Search, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(
+                imageVector = Icons.Default.Search,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Spacer(modifier = Modifier.width(8.dp))
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface
+                ),
                 decorationBox = { innerTextField ->
                     Box(contentAlignment = Alignment.CenterStart) {
                         if (value.isEmpty()) {
@@ -1227,8 +1206,15 @@ fun FilterSearchField(
                 }
             )
             if (value.isNotEmpty()) {
-                IconButton(onClick = { onValueChange("") }, modifier = Modifier.size(24.dp)) {
-                    Icon(Icons.Default.Close, null, modifier = Modifier.size(14.dp))
+                IconButton(
+                    onClick = { onValueChange("") },
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
                 }
             }
         }

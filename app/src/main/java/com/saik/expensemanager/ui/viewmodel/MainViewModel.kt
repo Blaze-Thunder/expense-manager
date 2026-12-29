@@ -1,38 +1,34 @@
 package com.saik.expensemanager.ui.viewmodel
 
 import android.app.Application
-import android.util.Log
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
-import com.saik.expensemanager.data.db.AppDatabase
-import com.saik.expensemanager.data.model.*
-import com.saik.expensemanager.data.repository.AppRepository
-import kotlinx.coroutines.flow.*
-import kotlin.time.Duration.Companion.milliseconds
-import com.saik.expensemanager.util.FuzzySearch
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.work.*
+import androidx.work.workDataOf
+import com.saik.expensemanager.data.backup.BackupWorker
+import com.saik.expensemanager.data.backup.GoogleDriveService
+import com.saik.expensemanager.data.db.AppDatabase
+import com.saik.expensemanager.data.model.*
+import com.saik.expensemanager.data.repository.AppRepository
+import com.saik.expensemanager.ui.screens.AccountUtils
+import com.saik.expensemanager.util.FuzzySearch
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.InputStream
-import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.*
-import androidx.work.*
-import androidx.work.workDataOf
-import com.saik.expensemanager.data.backup.BackupWorker
-import com.saik.expensemanager.data.backup.GoogleDriveService
-import com.saik.expensemanager.data.model.CardSpendStatus
-import com.saik.expensemanager.data.model.CardSpendStatusRaw
 import java.util.concurrent.TimeUnit
 import kotlin.math.*
-import com.saik.expensemanager.ui.screens.AccountUtils
+import kotlin.time.Duration.Companion.milliseconds
 
 enum class ViewMode { DAILY, WEEKLY, CALENDAR, MONTHLY, YEARLY, CYCLE }
 
@@ -68,7 +64,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Settings
     val appSettings: StateFlow<AppSettings>
-    
+
     // Core loaded streams
     val budgetBooks: StateFlow<List<BudgetBook>>
     val allTransactions: StateFlow<List<Transaction>>
@@ -83,18 +79,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedBudgetBookId = MutableStateFlow<Long>(-1L)
     val selectedBudgetBookId = _selectedBudgetBookId.asStateFlow()
 
-    // Decoupled calendar states for specific screens
-    private val _transactionsCalendar = MutableStateFlow<Calendar>(Calendar.getInstance())
+    // Independent per-tab calendars
+    private val _homeCalendar = MutableStateFlow(Calendar.getInstance())
+    val homeCalendar = _homeCalendar.asStateFlow()
+
+    private val _transactionsCalendar = MutableStateFlow(Calendar.getInstance())
     val transactionsCalendar = _transactionsCalendar.asStateFlow()
 
-    private val _statsCalendar = MutableStateFlow<Calendar>(Calendar.getInstance())
+    private val _statsCalendar = MutableStateFlow(Calendar.getInstance())
     val statsCalendar = _statsCalendar.asStateFlow()
 
-    private val _accountsCalendar = MutableStateFlow<Calendar>(Calendar.getInstance())
+    private val _accountsCalendar = MutableStateFlow(Calendar.getInstance())
     val accountsCalendar = _accountsCalendar.asStateFlow()
 
-    private val _filterDateRange = MutableStateFlow<Pair<Long, Long>?>(null)
-    val filterDateRange = _filterDateRange.asStateFlow()
+    // Period picker is the single date owner. Custom ranges for Txns and Stats.
+    private val _transactionsCustomRange = MutableStateFlow<Pair<Long, Long>?>(null)
+    val transactionsCustomRange = _transactionsCustomRange.asStateFlow()
+
+    private val _statsCustomRange = MutableStateFlow<Pair<Long, Long>?>(null)
+    val statsCustomRange = _statsCustomRange.asStateFlow()
+
+    // Legacy aliases retained for compatibility; now represent custom ranges.
+    val filterDateRange = transactionsCustomRange
+    val statsFilterDateRange = statsCustomRange
 
     private val _filterAccountIds = MutableStateFlow<Set<Long>>(emptySet())
     val filterAccountIds = _filterAccountIds.asStateFlow()
@@ -107,9 +114,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _filterTransactionTypes = MutableStateFlow<Set<String>>(emptySet())
     val filterTransactionTypes = _filterTransactionTypes.asStateFlow()
-
-    private val _statsFilterDateRange = MutableStateFlow<Pair<Long, Long>?>(null)
-    val statsFilterDateRange = _statsFilterDateRange.asStateFlow()
 
     private val _statsFilterAccountIds = MutableStateFlow<Set<Long>>(emptySet())
     val statsFilterAccountIds = _statsFilterAccountIds.asStateFlow()
@@ -145,7 +149,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isAccountsHomeExpanded = MutableStateFlow(false)
     val isAccountsHomeExpanded = _isAccountsHomeExpanded.asStateFlow()
 
-    private val _statsViewMode = MutableStateFlow(0) // 0: Weekly, 1: Monthly, 2: Total
+    private val _statsViewMode = MutableStateFlow(0) // 0: Weekly, 1: Monthly, 2: Yearly, 3: Total
     val statsViewMode = _statsViewMode.asStateFlow()
 
     private val _statsType = MutableStateFlow("EXPENSE") // "EXPENSE" or "INCOME"
@@ -223,7 +227,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val qualifyingRefunds = periodTxs.filter { isFeeWaiverRefund(it, account.id) }.sumOf { it.amount }
                 val currentSpend = maxOf(0.0, qualifyingExpenses - qualifyingRefunds)
                 val threshold = account.feeWaiverThreshold!!
-                
+
                 if (currentSpend < threshold) {
                     val daysLeft = maxOf(0, ((feeEndMs - now) / (24 * 60 * 60 * 1000)).toInt())
                     CardSpendStatus(
@@ -237,8 +241,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     null
                 }
-            }.sortedWith(compareBy<CardSpendStatus> { it.daysLeftInCycle ?: Int.MAX_VALUE }
-                .thenByDescending { it.threshold - it.currentSpend })
+            }.sortedWith(
+                compareBy<CardSpendStatus> { it.daysLeftInCycle ?: Int.MAX_VALUE }
+                    .thenByDescending { it.threshold - it.currentSpend }
+            )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
         // Automatically select the first budget book once available (only once)
@@ -250,19 +256,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Ensure default categories are setup on first run
+        // App init: defaults, cleanup, recurring generation, backup
         viewModelScope.launch {
             repository.populateDefaultCategoriesIfNeeded()
-            
+
+            cleanupOrphanCategoriesOnce()
+
             // Clean up future recurring transactions and generate due ones in one pass
             repository.deleteFutureGeneratedTransactions(System.currentTimeMillis())
 
             generateRepetitiveTransactions()
-            
+
             _isLoading.value = false
-            
+
             ensureBackupScheduled(getApplication())
         }
+    }
+
+    private suspend fun cleanupOrphanCategoriesOnce() {
+        val prefs = getApplication<Application>()
+            .getSharedPreferences("filter_migrations", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("orphan_categories_cleaned", false)) return
+
+        val cats = repository.allCategories.first()
+        val parentIds = cats.filter { it.parentId == null }.map { it.id }.toSet()
+        val orphans = cats.filter { it.parentId != null && it.parentId !in parentIds }
+        orphans.forEach { repository.deleteCategory(it) }
+
+        val validKeys = mutableSetOf<String>()
+        cats.filter { it.parentId == null }.forEach { parent ->
+            validKeys.add(parent.name)
+            cats.filter { it.parentId == parent.id }.forEach { child ->
+                validKeys.add("${parent.name}/${child.name}")
+            }
+        }
+
+        _filterCategoryNames.update { it.intersect(validKeys) }
+        _statsFilterCategoryNames.update { it.intersect(validKeys) }
+
+        prefs.edit().putBoolean("orphan_categories_cleaned", true).apply()
     }
 
     // Navigation triggers
@@ -278,6 +310,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statsViewMode.value = mode
     }
 
+    // Account expansion/group state
     fun toggleAccountExpansion(accountId: Long) {
         _expandedAccountId.value =
             if (_expandedAccountId.value == accountId) null else accountId
@@ -318,9 +351,174 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ===== Period helpers =====
+
+    private fun startOfPeriodMs(cal: Calendar, mode: ViewMode): Long {
+        val c = (cal.clone() as Calendar).apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return when (mode) {
+            ViewMode.DAILY, ViewMode.CALENDAR, ViewMode.CYCLE -> {
+                c.set(Calendar.DAY_OF_MONTH, 1)
+                c.timeInMillis
+            }
+            ViewMode.WEEKLY -> {
+                c.set(Calendar.DAY_OF_WEEK, c.firstDayOfWeek)
+                c.timeInMillis
+            }
+            ViewMode.MONTHLY, ViewMode.YEARLY -> {
+                c.set(Calendar.DAY_OF_YEAR, 1)
+                c.timeInMillis
+            }
+        }
+    }
+
+    private fun startOfStatsPeriodMs(cal: Calendar, mode: Int): Long {
+        val c = (cal.clone() as Calendar).apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return when (mode) {
+            0 -> {
+                c.set(Calendar.DAY_OF_WEEK, c.firstDayOfWeek)
+                c.timeInMillis
+            }
+            1 -> {
+                c.set(Calendar.DAY_OF_MONTH, 1)
+                c.timeInMillis
+            }
+            2 -> {
+                c.set(Calendar.DAY_OF_YEAR, 1)
+                c.timeInMillis
+            }
+            else -> Long.MAX_VALUE
+        }
+    }
+
+    // Home period actions
+    fun setHomeDate(dateMs: Long) {
+        _homeCalendar.value = Calendar.getInstance().apply { timeInMillis = dateMs }
+    }
+
+    fun selectHomeOffset(offset: Int) {
+        val next = (_homeCalendar.value.clone() as Calendar).apply { add(Calendar.MONTH, offset) }
+        val now = Calendar.getInstance()
+        if (offset > 0 && (next.get(Calendar.YEAR) > now.get(Calendar.YEAR) ||
+                    (next.get(Calendar.YEAR) == now.get(Calendar.YEAR) && next.get(Calendar.MONTH) > now.get(Calendar.MONTH)))
+        ) {
+            return
+        }
+        _homeCalendar.value = next
+    }
+
+    fun setHomeMonthYear(month: Int, year: Int) {
+        _homeCalendar.value = Calendar.getInstance().apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, month)
+            set(Calendar.DAY_OF_MONTH, 1)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+    }
+
+    fun goToTodayHome() {
+        _homeCalendar.value = Calendar.getInstance()
+    }
+
+    // Transactions period actions
+    fun setTransactionsDate(dateMs: Long) {
+        _transactionsCustomRange.value = null
+        _transactionsCalendar.value = Calendar.getInstance().apply { timeInMillis = dateMs }
+    }
+
+    fun setTransactionsCustomRange(fromMs: Long, toMs: Long) {
+        _transactionsCustomRange.value = fromMs to toMs
+    }
+
+    fun clearTransactionsCustomRange() {
+        _transactionsCustomRange.value = null
+        _transactionsCalendar.value = Calendar.getInstance()
+    }
+
+    fun goToTodayTransactions() {
+        clearTransactionsCustomRange()
+    }
+
+    fun canStepTransactionsForward(): Boolean {
+        if (_transactionsCustomRange.value != null) return false
+        val cal = (_transactionsCalendar.value.clone() as Calendar)
+        when (_viewMode.value) {
+            ViewMode.DAILY, ViewMode.CALENDAR, ViewMode.CYCLE -> cal.add(Calendar.MONTH, 1)
+            ViewMode.WEEKLY -> cal.add(Calendar.WEEK_OF_YEAR, 1)
+            ViewMode.MONTHLY, ViewMode.YEARLY -> cal.add(Calendar.YEAR, 1)
+        }
+        return startOfPeriodMs(cal, _viewMode.value) <= System.currentTimeMillis()
+    }
+
+    fun stepTransactions(offset: Int) {
+        if (_transactionsCustomRange.value != null) return
+        if (offset > 0 && !canStepTransactionsForward()) return
+        val cal = (_transactionsCalendar.value.clone() as Calendar)
+        when (_viewMode.value) {
+            ViewMode.DAILY, ViewMode.CALENDAR, ViewMode.CYCLE -> cal.add(Calendar.MONTH, offset)
+            ViewMode.WEEKLY -> cal.add(Calendar.WEEK_OF_YEAR, offset)
+            ViewMode.MONTHLY, ViewMode.YEARLY -> cal.add(Calendar.YEAR, offset)
+        }
+        _transactionsCalendar.value = cal
+    }
+
+    // Stats period actions
+    fun setStatsDate(dateMs: Long) {
+        _statsCustomRange.value = null
+        _statsCalendar.value = Calendar.getInstance().apply { timeInMillis = dateMs }
+    }
+
+    fun setStatsCustomRange(fromMs: Long, toMs: Long) {
+        _statsCustomRange.value = fromMs to toMs
+    }
+
+    fun clearStatsCustomRange() {
+        _statsCustomRange.value = null
+        _statsCalendar.value = Calendar.getInstance()
+    }
+
+    fun goToTodayStats() {
+        clearStatsCustomRange()
+    }
+
+    fun canStepStatsForward(): Boolean {
+        if (_statsCustomRange.value != null || _statsViewMode.value == 3) return false
+        val cal = (_statsCalendar.value.clone() as Calendar)
+        when (_statsViewMode.value) {
+            0 -> cal.add(Calendar.WEEK_OF_YEAR, 1)
+            1 -> cal.add(Calendar.MONTH, 1)
+            2 -> cal.add(Calendar.YEAR, 1)
+        }
+        return startOfStatsPeriodMs(cal, _statsViewMode.value) <= System.currentTimeMillis()
+    }
+
+    fun stepStats(offset: Int) {
+        if (_statsCustomRange.value != null || _statsViewMode.value == 3) return
+        if (offset > 0 && !canStepStatsForward()) return
+        val cal = (_statsCalendar.value.clone() as Calendar)
+        when (_statsViewMode.value) {
+            0 -> cal.add(Calendar.WEEK_OF_YEAR, offset)
+            1 -> cal.add(Calendar.MONTH, offset)
+            2 -> cal.add(Calendar.YEAR, offset)
+        }
+        _statsCalendar.value = cal
+    }
+
     // SCREEN-SPECIFIC CALENDAR ACTIONS
-    
-    // Transactions
+
+    // Transactions legacy helpers
     fun setTransactionsMonthYear(month: Int, year: Int) {
         val current = _transactionsCalendar.value.clone() as Calendar
         current.set(Calendar.MONTH, month)
@@ -329,9 +527,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTransactionsOffset(offset: Int) {
-        val current = _transactionsCalendar.value.clone() as Calendar
-        current.add(Calendar.MONTH, offset)
-        _transactionsCalendar.value = current
+        stepTransactions(offset)
     }
 
     fun selectTransactionsOffsetByPeriod(period: String, offset: Int) {
@@ -346,23 +542,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resetTransactionsCalendar() {
-        _transactionsCalendar.value = Calendar.getInstance()
+        clearTransactionsCustomRange()
     }
 
-    // Stats
+    // Stats legacy helpers
     fun resetStatsCalendar() {
-        _statsCalendar.value = Calendar.getInstance()
+        clearStatsCustomRange()
     }
 
     fun selectStatsOffset(mode: Int, offset: Int) {
-        val current = _statsCalendar.value.clone() as Calendar
-        when (mode) {
-            0 -> current.add(Calendar.WEEK_OF_YEAR, offset)
-            1 -> current.add(Calendar.MONTH, offset)
-            2 -> current.add(Calendar.YEAR, offset)
-            else -> {} // Total mode does not offset
-        }
-        _statsCalendar.value = current
+        stepStats(offset)
     }
 
     // Accounts
@@ -380,17 +569,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun addBudgetBook(name: String, budget: Double?, currency: String) {
         viewModelScope.launch {
             val isFirst = budgetBooks.value.isEmpty()
-            val id = repository.insertBudgetBook(BudgetBook(name = name, monthlyLimit = budget, currencyCode = currency, isDefault = isFirst))
+            val id = repository.insertBudgetBook(
+                BudgetBook(
+                    name = name,
+                    monthlyLimit = budget,
+                    currencyCode = currency,
+                    isDefault = isFirst
+                )
+            )
             if (_selectedBudgetBookId.value == -1L) {
                 _selectedBudgetBookId.value = id
             }
         }
     }
 
-    fun updateBudgetBook(id: Long, name: String, budget: Double?, currency: String, active: Boolean, startDate: Long? = null, endDate: Long? = null) {
+    fun updateBudgetBook(
+        id: Long,
+        name: String,
+        budget: Double?,
+        currency: String,
+        active: Boolean,
+        startDate: Long? = null,
+        endDate: Long? = null
+    ) {
         viewModelScope.launch {
             val existing = budgetBooks.value.find { it.id == id } ?: return@launch
-            repository.updateBudgetBook(existing.copy(name = name, monthlyLimit = budget, currencyCode = currency, isActive = active, startDate = startDate, endDate = endDate))
+            repository.updateBudgetBook(
+                existing.copy(
+                    name = name,
+                    monthlyLimit = budget,
+                    currencyCode = currency,
+                    isActive = active,
+                    startDate = startDate,
+                    endDate = endDate
+                )
+            )
         }
     }
 
@@ -434,22 +647,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             repository.deleteBudgetBook(budgetBook)
-            // If the deleted book was selected, reset selection
             if (_selectedBudgetBookId.value == budgetBook.id) {
                 val books = repository.allBudgetBooks.first()
-                _selectedBudgetBookId.value = books.find { !it.isClosed }?.id ?: books.firstOrNull()?.id ?: -1L
+                _selectedBudgetBookId.value =
+                    books.find { !it.isClosed }?.id ?: books.firstOrNull()?.id ?: -1L
             }
         }
     }
 
     fun addAccount(
-        name: String, 
-        type: String, 
-        linkedBookId: Long, 
-        isCc: Boolean = false, 
-        cycleStart: Int = 1, 
-        cycleEnd: Int = 28, 
-        iconName: String = "AccountBalanceWallet", 
+        name: String,
+        type: String,
+        linkedBookId: Long,
+        isCc: Boolean = false,
+        cycleStart: Int = 1,
+        cycleEnd: Int = 28,
+        iconName: String = "AccountBalanceWallet",
         initialBalance: Double = 0.0,
         trackFeeWaiver: Boolean = false,
         annualFeeAmount: Double? = null,
@@ -490,9 +703,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateAccountOrder(orderedAccounts: List<Account>) {
         viewModelScope.launch {
-            repository.updateAccounts(orderedAccounts.mapIndexed { index, account -> 
-                account.copy(displayOrder = index) 
-            })
+            repository.updateAccounts(
+                orderedAccounts.mapIndexed { index, account ->
+                    account.copy(displayOrder = index)
+                }
+            )
         }
     }
 
@@ -509,9 +724,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addGiftCard(brand: String, customBrandName: String?, code: String, amount: Double, purchaseDate: Long, validityDays: Int, note: String?) {
+    fun addGiftCard(
+        brand: String,
+        customBrandName: String?,
+        code: String,
+        amount: Double,
+        purchaseDate: Long,
+        validityDays: Int,
+        note: String?
+    ) {
         viewModelScope.launch {
-            repository.addGiftCard(brand, customBrandName, code, amount, purchaseDate, validityDays, note, _selectedBudgetBookId.value)
+            repository.addGiftCard(
+                brand,
+                customBrandName,
+                code,
+                amount,
+                purchaseDate,
+                validityDays,
+                note,
+                _selectedBudgetBookId.value
+            )
         }
     }
 
@@ -591,9 +823,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun reorderTemplates(ordered: List<TransactionTemplate>) {
         viewModelScope.launch {
-            repository.updateTemplates(ordered.mapIndexed { index, template ->
-                template.copy(displayOrder = index)
-            })
+            repository.updateTemplates(
+                ordered.mapIndexed { index, template ->
+                    template.copy(displayOrder = index)
+                }
+            )
         }
     }
 
@@ -613,21 +847,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun markGiftCardFullyUsed(accountId: Long, currentBalance: Double) {
-        // Keeping this for backward compatibility if any UI still calls it, 
-        // but it's logically deprecated for the pooled model.
+        // Deprecated for pooled model
     }
 
     fun correctAccountBalance(account: Account, targetBalance: Double) {
         viewModelScope.launch {
             val currentCalculatedBalance = getAccountBalanceFlow(account.id).first()
             val rawDiff = targetBalance - currentCalculatedBalance
-            // Round to 2 decimal places to avoid floating point precision issues
             val diff = (rawDiff * 100.0).roundToLong() / 100.0
-            
+
             if (diff != 0.0) {
                 val defaultBookId = budgetBooks.value.find { it.isDefault }?.id ?: -1L
-                
-                // Log Balance Correction as a transaction
+
                 repository.insertTransaction(
                     Transaction(
                         amount = kotlin.math.abs(diff),
@@ -640,12 +871,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
 
-                // Update current balance in account record (initialBalance remains unchanged)
-                repository.updateAccount(
-                    account.copy(
-                        currentBalance = targetBalance
-                    )
-                )
+                repository.updateAccount(account.copy(currentBalance = targetBalance))
             }
         }
     }
@@ -702,7 +928,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         toAccountId: Long,
         budgetBookId: Long,
         description: String,
-        giftCardItems: List<com.saik.expensemanager.data.model.GiftCardData>
+        giftCardItems: List<GiftCardData>
     ) {
         viewModelScope.launch {
             val finalBudgetBookId = budgetBooks.value.find { it.isDefault }?.id ?: budgetBookId
@@ -720,7 +946,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateTransferWithGiftCards(
         transaction: Transaction,
-        giftCardItems: List<com.saik.expensemanager.data.model.GiftCardData>
+        giftCardItems: List<GiftCardData>
     ) {
         viewModelScope.launch {
             repository.updateTransferWithGiftCards(transaction, giftCardItems)
@@ -737,9 +963,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addCategory(name: String, type: String, color: Int, parentId: Long? = null, iconName: String = "Label", onCreated: (Long) -> Unit = {}) {
+    fun addCategory(
+        name: String,
+        type: String,
+        color: Int,
+        parentId: Long? = null,
+        iconName: String = "Label",
+        onCreated: (Long) -> Unit = {}
+    ) {
         viewModelScope.launch {
-            val id = repository.insertCategory(Category(name = name, type = type, color = color, parentId = parentId, iconName = iconName))
+            val id = repository.insertCategory(
+                Category(name = name, type = type, color = color, parentId = parentId, iconName = iconName)
+            )
             onCreated(id)
         }
     }
@@ -763,7 +998,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setCategoryAlert(categoryName: String, amount: Double, enabled: Boolean) {
         viewModelScope.launch {
-            repository.insertCategoryAlert(CategoryAlert(categoryName = categoryName, limitAmount = amount, isEnabled = enabled))
+            repository.insertCategoryAlert(
+                CategoryAlert(categoryName = categoryName, limitAmount = amount, isEnabled = enabled)
+            )
         }
     }
 
@@ -772,6 +1009,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.deleteCategoryAlert(alert)
         }
     }
+
+    // ===== Recurring =====
+
+    private fun startOfTomorrowMs(): Long = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+        add(Calendar.DAY_OF_YEAR, 1)
+    }.timeInMillis
 
     fun generateRepetitiveTransactions(untilDateMs: Long? = null, fromDateMs: Long? = null) {
         viewModelScope.launch(Dispatchers.Default) {
@@ -789,16 +1036,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 set(Calendar.MILLISECOND, 999)
             }.timeInMillis
 
-            // Use today's start-of-day as the minimum generation date by default.
-            // This prevents regenerating manually-deleted past occurrences during app init
-            // or when updating a recurring template.
             val todayStartMs = Calendar.getInstance().apply {
                 set(Calendar.HOUR_OF_DAY, 0)
                 set(Calendar.MINUTE, 0)
                 set(Calendar.SECOND, 0)
                 set(Calendar.MILLISECOND, 0)
             }.timeInMillis
-            
+
             val minDateMs = fromDateMs ?: todayStartMs
 
             val newTransactions = mutableListOf<Transaction>()
@@ -806,44 +1050,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             for (rep in reps) {
                 val startCal = Calendar.getInstance().apply { timeInMillis = rep.startDate }
                 val occurrenceCal = startCal.clone() as Calendar
-                
+
                 if (rep.frequency == "WEEKLY" && rep.dayOfWeek != null) {
                     while (occurrenceCal.get(Calendar.DAY_OF_WEEK) != rep.dayOfWeek) {
                         occurrenceCal.add(Calendar.DAY_OF_YEAR, 1)
                     }
                 }
-                
+
                 if (rep.frequency == "MONTHLY" && rep.dayOfMonth != null) {
-                    occurrenceCal.set(Calendar.DAY_OF_MONTH, minOf(rep.dayOfMonth, occurrenceCal.getActualMaximum(Calendar.DAY_OF_MONTH)))
+                    occurrenceCal.set(
+                        Calendar.DAY_OF_MONTH,
+                        minOf(rep.dayOfMonth, occurrenceCal.getActualMaximum(Calendar.DAY_OF_MONTH))
+                    )
                 }
 
                 var safetyCounter = 0
                 var countGeneratedForThisRep = 0
-                
+
                 while (occurrenceCal.timeInMillis <= limit && safetyCounter < 5000) {
                     safetyCounter++
                     val occurrenceMs = occurrenceCal.timeInMillis
-                    
+
                     if (rep.endDate != null && occurrenceMs > rep.endDate) break
                     if (rep.occurrences != null && countGeneratedForThisRep >= rep.occurrences) break
 
                     val key = Pair(rep.id, occurrenceMs)
-                    // Skip occurrences before the minimum date (e.g., don't regenerate
-                    // manually deleted past transactions when updating a recurring template).
                     if (occurrenceMs < minDateMs) {
                         countGeneratedForThisRep++
-                        when (rep.frequency.uppercase()) {
-                            "DAILY", "DAY" -> occurrenceCal.add(Calendar.DAY_OF_YEAR, rep.interval)
-                            "WEEKLY", "WEEK" -> occurrenceCal.add(Calendar.WEEK_OF_YEAR, rep.interval)
-                            "MONTHLY", "MONTH" -> {
-                                occurrenceCal.add(Calendar.MONTH, rep.interval)
-                                if (rep.dayOfMonth != null) {
-                                    occurrenceCal.set(Calendar.DAY_OF_MONTH, minOf(rep.dayOfMonth, occurrenceCal.getActualMaximum(Calendar.DAY_OF_MONTH)))
-                                }
-                            }
-                            "YEARLY", "YEAR" -> occurrenceCal.add(Calendar.YEAR, rep.interval)
-                            else -> break
-                        }
+                        advanceOccurrence(occurrenceCal, rep)
                         continue
                     }
 
@@ -880,27 +1114,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         )
                     }
-                    
+
                     countGeneratedForThisRep++
-                    
-                    when (rep.frequency.uppercase()) {
-                        "DAILY", "DAY" -> occurrenceCal.add(Calendar.DAY_OF_YEAR, rep.interval)
-                        "WEEKLY", "WEEK" -> occurrenceCal.add(Calendar.WEEK_OF_YEAR, rep.interval)
-                        "MONTHLY", "MONTH" -> {
-                            occurrenceCal.add(Calendar.MONTH, rep.interval)
-                            if (rep.dayOfMonth != null) {
-                                occurrenceCal.set(Calendar.DAY_OF_MONTH, minOf(rep.dayOfMonth, occurrenceCal.getActualMaximum(Calendar.DAY_OF_MONTH)))
-                            }
-                        }
-                        "YEARLY", "YEAR" -> occurrenceCal.add(Calendar.YEAR, rep.interval)
-                        else -> break
-                    }
+                    advanceOccurrence(occurrenceCal, rep)
                 }
             }
-            
+
             if (newTransactions.isNotEmpty()) {
                 repository.insertTransactions(newTransactions)
             }
+        }
+    }
+
+    private fun advanceOccurrence(occurrenceCal: Calendar, rep: RepetitiveTransaction) {
+        when (rep.frequency.uppercase()) {
+            "DAILY", "DAY" -> occurrenceCal.add(Calendar.DAY_OF_YEAR, rep.interval)
+            "WEEKLY", "WEEK" -> occurrenceCal.add(Calendar.WEEK_OF_YEAR, rep.interval)
+            "MONTHLY", "MONTH" -> {
+                occurrenceCal.add(Calendar.MONTH, rep.interval)
+                if (rep.dayOfMonth != null) {
+                    occurrenceCal.set(
+                        Calendar.DAY_OF_MONTH,
+                        minOf(rep.dayOfMonth, occurrenceCal.getActualMaximum(Calendar.DAY_OF_MONTH))
+                    )
+                }
+            }
+            "YEARLY", "YEAR" -> occurrenceCal.add(Calendar.YEAR, rep.interval)
         }
     }
 
@@ -957,45 +1196,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isCreditCardPayment = isCreditCardPayment
                 )
             )
-            
+
             if (linkTransactionId != null) {
                 val allTxs = repository.allTransactions.firstOrNull() ?: emptyList()
                 allTxs.find { it.id == linkTransactionId }?.let { tx ->
-                    repository.updateTransaction(tx.copy(
-                        amount = amount,
-                        type = type,
-                        category = category,
-                        subCategory = subCategory,
-                        dateTime = startDateMs,
-                        linkedAccountId = accountId,
-                        toAccountId = toAccountId,
-                        description = description,
-                        repetitiveId = repId,
-                        repetitiveOccurrenceDate = startDateMs,
-                        isGeneratedFromRecurrence = true
-                    ))
+                    repository.updateTransaction(
+                        tx.copy(
+                            amount = amount,
+                            type = type,
+                            category = category,
+                            subCategory = subCategory,
+                            dateTime = startDateMs,
+                            linkedAccountId = accountId,
+                            toAccountId = toAccountId,
+                            description = description,
+                            repetitiveId = repId,
+                            repetitiveOccurrenceDate = startDateMs,
+                            isGeneratedFromRecurrence = true
+                        )
+                    )
                 }
             }
 
-            // Immediately trigger generation for newly added template, including past occurrences if any
             if (linkTransactionId == null) {
                 // New recurring series: preserve existing behavior.
                 generateRepetitiveTransactions(fromDateMs = 0L)
             }
-// If linkTransactionId != null, the existing transaction is the first occurrence.
-// Do not backfill past occurrences.
+            // If linkTransactionId != null, the existing transaction is the first occurrence.
+            // Do not backfill past occurrences.
 
             _isLoading.value = false
         }
     }
-
-    private fun startOfTomorrowMs(): Long = Calendar.getInstance().apply {
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-        add(Calendar.DAY_OF_YEAR, 1)
-    }.timeInMillis
 
     fun updateRepetitiveTransaction(rep: RepetitiveTransaction) {
         viewModelScope.launch {
@@ -1051,19 +1283,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setFilterDateRange(range: Pair<Long, Long>?) { _filterDateRange.value = range }
-    fun setFilterAccounts(ids: Set<Long>) { _filterAccountIds.value = ids }
-    fun setFilterCategories(names: Set<String>) { _filterCategoryNames.value = names }
-    fun setFilterTransactionTypes(types: Set<String>) { _filterTransactionTypes.value = types }
-    fun setSearchQuery(query: String) { _searchQuery.value = query }
+    // ===== Filters =====
 
-    fun setStatsFilterDateRange(range: Pair<Long, Long>?) { _statsFilterDateRange.value = range }
-    fun setStatsFilterAccounts(ids: Set<Long>) { _statsFilterAccountIds.value = ids }
-    fun setStatsFilterCategories(names: Set<String>) { _statsFilterCategoryNames.value = names }
-    fun setStatsFilterTransactionTypes(types: Set<String>) { _statsFilterTransactionTypes.value = types }
+    fun setFilterDateRange(range: Pair<Long, Long>?) {
+        _transactionsCustomRange.value = range
+    }
+
+    fun setFilterAccounts(ids: Set<Long>) {
+        _filterAccountIds.value = ids
+    }
+
+    fun setFilterCategories(names: Set<String>) {
+        _filterCategoryNames.value = names
+    }
+
+    fun setFilterTransactionTypes(types: Set<String>) {
+        _filterTransactionTypes.value = types
+    }
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun setStatsFilterDateRange(range: Pair<Long, Long>?) {
+        _statsCustomRange.value = range
+    }
+
+    fun setStatsFilterAccounts(ids: Set<Long>) {
+        _statsFilterAccountIds.value = ids
+    }
+
+    fun setStatsFilterCategories(names: Set<String>) {
+        _statsFilterCategoryNames.value = names
+    }
+
+    fun setStatsFilterTransactionTypes(types: Set<String>) {
+        _statsFilterTransactionTypes.value = types
+    }
 
     fun clearFilters() {
-        _filterDateRange.value = null
         _filterAccountIds.value = emptySet()
         _filterCategoryNames.value = emptySet()
         _filterTransactionTypes.value = emptySet()
@@ -1071,7 +1329,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearStatsFilters() {
-        _statsFilterDateRange.value = null
         _statsFilterAccountIds.value = emptySet()
         _statsFilterCategoryNames.value = emptySet()
         _statsFilterTransactionTypes.value = emptySet()
@@ -1097,9 +1354,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAccountsViewMode(mode: ViewMode, account: Account? = null) {
         _accountsViewMode.value = mode
         val now = Calendar.getInstance()
-        
+
         if (mode == ViewMode.DAILY && account?.isCreditCard == true) {
-            // Find current active cycle start
             val today = now.get(Calendar.DAY_OF_MONTH)
             val start = (now.clone() as Calendar).apply {
                 if (today < account.billingCycleStartDay) {
@@ -1110,7 +1366,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _accountsCalendar.value = start
         } else {
-            // Reset to 1st of month for consistency in non-CC views
             val start = (now.clone() as Calendar).apply {
                 set(Calendar.DAY_OF_MONTH, 1)
                 set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
@@ -1123,32 +1378,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectAccountsOffset(offset: Int, account: Account? = null) {
         val current = _accountsCalendar.value.clone() as Calendar
         when (_accountsViewMode.value) {
-            ViewMode.DAILY -> {
-                // For CC, we move by cycles, for others by months
-                current.add(Calendar.MONTH, offset)
-            }
+            ViewMode.DAILY -> current.add(Calendar.MONTH, offset)
             ViewMode.MONTHLY, ViewMode.YEARLY -> current.add(Calendar.YEAR, offset)
             else -> current.add(Calendar.MONTH, offset)
         }
         _accountsCalendar.value = current
     }
 
-    fun computeAccountSummary(accountId: Long, account: Account? = null): Flow<AccountSummary> = 
+    fun computeAccountSummary(accountId: Long, account: Account? = null): Flow<AccountSummary> =
         combine(allTransactions, accountsCalendar, accountsViewMode) { txs, cal, mode ->
-            
+
             val accountTxs = txs.filter { it.linkedAccountId == accountId || it.toAccountId == accountId }
-            
+
             val (startMs, endMs) = when (mode) {
                 ViewMode.DAILY -> {
                     if (account?.isCreditCard == true) {
-                        // cal IS the cycle start date in our new CC detail logic
-                        val start = (cal.clone() as Calendar).apply { 
-                            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) 
+                        val start = (cal.clone() as Calendar).apply {
+                            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
                         }
                         val end = (start.clone() as Calendar).apply { add(Calendar.MONTH, 1); add(Calendar.MILLISECOND, -1) }
                         start.timeInMillis to end.timeInMillis
                     } else {
-                        val start = (cal.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1); set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }
+                        val start = (cal.clone() as Calendar).apply {
+                            set(Calendar.DAY_OF_MONTH, 1); set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                        }
                         val end = (start.clone() as Calendar).apply { add(Calendar.MONTH, 1); add(Calendar.MILLISECOND, -1) }
                         start.timeInMillis to end.timeInMillis
                     }
@@ -1160,7 +1413,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val end = (start.clone() as Calendar).apply { add(Calendar.YEAR, 1); add(Calendar.MILLISECOND, -1) }
                         start.timeInMillis to end.timeInMillis
                     } else {
-                        val start = (cal.clone() as Calendar).apply { set(Calendar.DAY_OF_YEAR, 1); set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }
+                        val start = (cal.clone() as Calendar).apply {
+                            set(Calendar.DAY_OF_YEAR, 1); set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                        }
                         val end = (start.clone() as Calendar).apply { add(Calendar.YEAR, 1); add(Calendar.MILLISECOND, -1) }
                         start.timeInMillis to end.timeInMillis
                     }
@@ -1169,10 +1424,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val filteredTxs = accountTxs.filter { it.dateTime in startMs..endMs }
-            
-            val income = filteredTxs.filter { ((it.linkedAccountId == accountId && it.type == "INCOME") || (it.toAccountId == accountId && it.type == "TRANSFER")) && !it.isBalanceCorrection }.sumOf { it.amount }
-            val expense = filteredTxs.filter { (it.linkedAccountId == accountId && (it.type == "EXPENSE" || (it.type == "TRANSFER" && it.toAccountId != null))) && !it.isBalanceCorrection }.sumOf { it.amount }
-            
+
+            val income = filteredTxs.filter {
+                ((it.linkedAccountId == accountId && it.type == "INCOME") ||
+                        (it.toAccountId == accountId && it.type == "TRANSFER")) && !it.isBalanceCorrection
+            }.sumOf { it.amount }
+
+            val expense = filteredTxs.filter {
+                (it.linkedAccountId == accountId && (it.type == "EXPENSE" || (it.type == "TRANSFER" && it.toAccountId != null))) && !it.isBalanceCorrection
+            }.sumOf { it.amount }
+
             AccountSummary(income, expense, income - expense, filteredTxs.sortedByDescending { it.dateTime })
         }
 
@@ -1185,24 +1446,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ViewMode.MONTHLY -> {
                     val year = cal.get(Calendar.YEAR)
                     val now = Calendar.getInstance()
-                    
-                    // Determine which month to start from based on current active cycle
+
                     val startMonthIndex = if (year == now.get(Calendar.YEAR)) {
                         val today = now.get(Calendar.DAY_OF_MONTH)
                         if (account?.isCreditCard == true && today < account.billingCycleStartDay) {
-                             now.get(Calendar.MONTH) - 1
+                            now.get(Calendar.MONTH) - 1
                         } else {
-                             now.get(Calendar.MONTH)
+                            now.get(Calendar.MONTH)
                         }
                     } else 11
-                    
+
                     for (mIdx in startMonthIndex downTo 0) {
-                        val mStart = Calendar.getInstance().apply { 
-                            set(year, mIdx, 1, 0, 0, 0); set(Calendar.MILLISECOND, 0) 
+                        val mStart = Calendar.getInstance().apply {
+                            set(year, mIdx, 1, 0, 0, 0); set(Calendar.MILLISECOND, 0)
                         }
-                        
+
                         val (start, end) = if (account?.isCreditCard == true) {
-                            // Find the cycle starting in this month
                             val cycleStart = getCycleStartForCalendar(account, mStart)
                             val cycleEnd = (cycleStart.clone() as Calendar).apply { add(Calendar.MONTH, 1); add(Calendar.DAY_OF_YEAR, -1) }
                             cycleStart to cycleEnd
@@ -1213,17 +1472,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                         val filteredTxs = accountTxs.filter { it.dateTime in start.timeInMillis..end.timeInMillis }
                         if (filteredTxs.isNotEmpty()) {
-                            val inc = filteredTxs.filter { ((it.linkedAccountId == accountId && it.type == "INCOME") || (it.toAccountId == accountId && it.type == "TRANSFER")) && !it.isBalanceCorrection }.sumOf { it.amount }
-                            val exp = filteredTxs.filter { (it.linkedAccountId == accountId && (it.type == "EXPENSE" || (it.type == "TRANSFER" && it.toAccountId != null))) && !it.isBalanceCorrection }.sumOf { it.amount }
+                            val inc = filteredTxs.filter {
+                                ((it.linkedAccountId == accountId && it.type == "INCOME") ||
+                                        (it.toAccountId == accountId && it.type == "TRANSFER")) && !it.isBalanceCorrection
+                            }.sumOf { it.amount }
+
+                            val exp = filteredTxs.filter {
+                                (it.linkedAccountId == accountId && (it.type == "EXPENSE" || (it.type == "TRANSFER" && it.toAccountId != null))) && !it.isBalanceCorrection
+                            }.sumOf { it.amount }
+
                             val label = SimpleDateFormat("MMM", Locale.US).format(start.time)
                             val range = "${SimpleDateFormat("MM.dd", Locale.US).format(start.time)} - ${SimpleDateFormat("MM.dd", Locale.US).format(end.time)}"
                             result.add(GroupedSummary(label, inc, exp, inc - exp, range))
                         }
                     }
                 }
-                ViewMode.YEARLY -> {
-                    // Annual summary is displayed in the header, no list items needed
-                }
+                ViewMode.YEARLY -> {}
                 else -> {}
             }
             result
@@ -1252,13 +1516,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return cycleStart
     }
 
-    fun computeCreditCardCycleSummary(account: Account): Flow<CreditCardBillingSummary> = 
+    fun computeCreditCardCycleSummary(account: Account): Flow<CreditCardBillingSummary> =
         combine(allTransactions, accountsCycleOffset) { txs, offset ->
             val cardTxs = txs.filter { it.linkedAccountId == account.id || it.toAccountId == account.id }
-            
+
             val currentCycleStart = getCycleStart(account, offset)
             val cycleStartMs = currentCycleStart.timeInMillis
-            
+
             fun calculateSignedBalance(list: List<Transaction>): Double {
                 return list.sumOf { tx ->
                     if (tx.linkedAccountId == account.id) {
@@ -1277,12 +1541,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val carryForwardSignedBalance = initialDebt + calculateSignedBalance(cardTxs.filter { it.dateTime < cycleStartMs })
             val currentCycleEndMs = (currentCycleStart.clone() as Calendar).apply { add(Calendar.MONTH, 1) }.timeInMillis
             val currentCycleTxs = cardTxs.filter { it.dateTime >= cycleStartMs && it.dateTime < currentCycleEndMs }
-            
+
             val cardTotalSignedBalance = initialDebt + calculateSignedBalance(cardTxs)
 
             val currentCycleReductions = currentCycleTxs.sumOf { tx ->
                 if (tx.toAccountId == account.id && tx.type == "TRANSFER" && tx.isCreditCardPayment) tx.amount
-                else if (tx.linkedAccountId == account.id && tx.type == "INCOME" && (tx.category == "Cashback" || tx.category == "Refund" || tx.category == "Refunds")) tx.amount
+                else if (tx.linkedAccountId == account.id && tx.type == "INCOME" &&
+                    (tx.category == "Cashback" || tx.category == "Refund" || tx.category == "Refunds")
+                ) tx.amount
                 else 0.0
             }
 
@@ -1382,42 +1648,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val settings = repository.getAppSettings() ?: return@launch
             val workManager = WorkManager.getInstance(context)
             val freqDays = settings.autoBackupFrequencyDays.toLong()
-            
-            // Flex interval: a reasonable window so WorkManager can pick an optimal time
-            // without drifting too far from the intended schedule
+
             val flexMinutes = when {
-                freqDays <= 1 -> 240L // Daily: 4 hour flex (increased from 30 min)
-                freqDays <= 7 -> 480L // Weekly: 8 hour flex
-                else -> 720L          // Monthly: 12 hour flex
+                freqDays <= 1 -> 240L
+                freqDays <= 7 -> 480L
+                else -> 720L
             }
 
-            // 1. Local Backup Work (No network constraint)
             if (settings.localBackupEnabled && settings.autoBackupFrequencyDays > 0 && settings.backupFolderUri != null) {
                 val localRequest = PeriodicWorkRequestBuilder<BackupWorker>(
                     freqDays, TimeUnit.DAYS,
                     flexMinutes, TimeUnit.MINUTES
                 )
-                    .setInputData(androidx.work.workDataOf("backup_type" to "local"))
+                    .setInputData(workDataOf("backup_type" to "local"))
                     .setConstraints(
                         Constraints.Builder()
                             .setRequiresBatteryNotLow(true)
                             .build()
                     )
-                    .setBackoffCriteria(
-                        BackoffPolicy.EXPONENTIAL,
-                        1, TimeUnit.MINUTES
-                    )
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
                     .build()
-                workManager.enqueueUniquePeriodicWork(
-                    "local_backup_work",
-                    policy,
-                    localRequest
-                )
+                workManager.enqueueUniquePeriodicWork("local_backup_work", policy, localRequest)
             } else {
                 cancelLocalBackup(context)
             }
 
-            // 2. Cloud Backup Work (Network constraint)
             if (settings.cloudBackupEnabled && settings.autoBackupFrequencyDays > 0 && settings.googleAccountEmail != null) {
                 val networkType = if (settings.cloudBackupOnMetered) NetworkType.CONNECTED else NetworkType.UNMETERED
                 val constraints = Constraints.Builder()
@@ -1428,18 +1683,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     freqDays, TimeUnit.DAYS,
                     flexMinutes, TimeUnit.MINUTES
                 )
-                    .setInputData(androidx.work.workDataOf("backup_type" to "cloud"))
+                    .setInputData(workDataOf("backup_type" to "cloud"))
                     .setConstraints(constraints)
-                    .setBackoffCriteria(
-                        BackoffPolicy.EXPONENTIAL,
-                        1, TimeUnit.MINUTES
-                    )
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
                     .build()
-                workManager.enqueueUniquePeriodicWork(
-                    "cloud_backup_work",
-                    policy,
-                    cloudRequest
-                )
+                workManager.enqueueUniquePeriodicWork("cloud_backup_work", policy, cloudRequest)
             } else {
                 cancelCloudBackup(context)
             }
@@ -1451,10 +1699,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val settings = repository.getAppSettings() ?: return@launch
             val now = System.currentTimeMillis()
             val freqMs = settings.autoBackupFrequencyDays.toLong() * 24 * 60 * 60 * 1000
-            
+
             val workManager = WorkManager.getInstance(context)
 
-            // 1. Kick off immediate one-time backup if due (app start is a great time)
             if (settings.localBackupEnabled && settings.backupFolderUri != null && (now - settings.lastLocalBackupTime >= freqMs)) {
                 val immediateLocal = OneTimeWorkRequestBuilder<BackupWorker>()
                     .setInputData(workDataOf("backup_type" to "local"))
@@ -1462,21 +1709,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .build()
                 workManager.enqueueUniqueWork("local_backup_immediate", ExistingWorkPolicy.REPLACE, immediateLocal)
             }
-            
+
             if (settings.cloudBackupEnabled && settings.googleAccountEmail != null && (now - settings.lastBackupTime >= freqMs)) {
                 val networkType = if (settings.cloudBackupOnMetered) NetworkType.CONNECTED else NetworkType.UNMETERED
                 val immediateCloud = OneTimeWorkRequestBuilder<BackupWorker>()
                     .setInputData(workDataOf("backup_type" to "cloud"))
-                    .setConstraints(Constraints.Builder()
-                        .setRequiredNetworkType(networkType)
-                        .setRequiresBatteryNotLow(true)
-                        .build())
+                    .setConstraints(
+                        Constraints.Builder()
+                            .setRequiredNetworkType(networkType)
+                            .setRequiresBatteryNotLow(true)
+                            .build()
+                    )
                     .build()
                 workManager.enqueueUniqueWork("cloud_backup_immediate", ExistingWorkPolicy.REPLACE, immediateCloud)
             }
 
-            // 2. Ensure periodic work is enqueued (use KEEP to avoid resetting timer)
-            scheduleBackup(context) 
+            scheduleBackup(context)
         }
     }
 
@@ -1499,9 +1747,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val googleDriveService = GoogleDriveService(context, email)
 
         try {
-            // Flush WAL to main DB file
             AppDatabase.checkpoint(context)
-            
+
             val dbFile = context.getDatabasePath("expense_tracker_db")
             if (dbFile.exists()) {
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -1516,10 +1763,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 tempFile.delete()
 
                 if (fileId != null) {
-                    // Use targeted DAO update to avoid stale-write race with BackupWorker
                     repository.updateLastBackupTime(System.currentTimeMillis())
                     googleDriveService.deleteOldBackups(15)
-                    // Re-enqueue periodic work so it picks up from now
                     ensureBackupScheduled(context)
                     true
                 } else {
@@ -1542,34 +1787,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val tempFile = File(context.cacheDir, "temp_restore.db")
             val success = googleDriveService.downloadBackup(fileId, tempFile)
-            
+
             if (success) {
-                // Close database before restoration
                 AppDatabase.closeDatabase()
-                
+
                 val dbFile = context.getDatabasePath("expense_tracker_db")
                 val dbDir = dbFile.parentFile
-                
-                // Delete all auxiliary database files (WAL, SHM, Journal)
+
                 dbDir?.listFiles()?.forEach { file ->
                     if (file.name.startsWith(dbFile.name)) {
                         file.delete()
                     }
                 }
 
-                // Copy with sync
                 val inputStream = FileInputStream(tempFile)
                 val outputStream = FileOutputStream(dbFile)
                 inputStream.use { input ->
                     outputStream.use { output ->
                         input.copyTo(output)
-                        output.fd.sync() // Ensure data is physically written
+                        output.fd.sync()
                     }
                 }
-                
+
                 tempFile.delete()
-                
-                // Restart app on Main thread
+
                 withContext(Dispatchers.Main) {
                     restartApp(context)
                 }
@@ -1587,28 +1828,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val settings = repository.getAppSettings() ?: return@launch
             val folderUri = settings.backupFolderUri ?: return@launch
-            
+
             try {
-                // Flush WAL to main DB file
                 AppDatabase.checkpoint(context)
 
                 val dbFile = context.getDatabasePath("expense_tracker_db")
-                
+
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 val backupFileName = "expense_backup_$timestamp.db"
-                
+
                 val root = DocumentFile.fromTreeUri(context, Uri.parse(folderUri))
                 val backupFile = root?.createFile("application/x-sqlite3", backupFileName)
-                
+
                 backupFile?.let { bFile ->
                     context.contentResolver.openOutputStream(bFile.uri)?.use { out ->
                         dbFile.inputStream().use { it.copyTo(out) }
                     }
-                    
-                    // Use targeted DAO update to avoid stale-write race with BackupWorker
+
                     repository.updateLastLocalBackupTime(System.currentTimeMillis())
-                    
-                    // Cleanup old backups (older than 15 days)
+
                     val fifteenDaysAgo = System.currentTimeMillis() - (15L * 24 * 60 * 60 * 1000)
                     root?.listFiles()?.forEach { file ->
                         val lastMod = file.lastModified()
@@ -1626,32 +1864,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun restoreBackup(context: Context, backupUri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                // Close database before restoration
                 AppDatabase.closeDatabase()
-                
+
                 val dbFile = context.getDatabasePath("expense_tracker_db")
                 val dbDir = dbFile.parentFile
 
-                // Delete all auxiliary database files (WAL, SHM, Journal)
                 dbDir?.listFiles()?.forEach { file ->
                     if (file.name.startsWith(dbFile.name)) {
                         file.delete()
                     }
                 }
 
-                // Copy with sync
                 val inputStream = context.contentResolver.openInputStream(backupUri)
                 val outputStream = FileOutputStream(dbFile)
                 if (inputStream != null) {
                     inputStream.use { input ->
                         outputStream.use { output ->
                             input.copyTo(output)
-                            output.fd.sync() // Ensure data is physically written
+                            output.fd.sync()
                         }
                     }
                 }
-                
-                // Restart app on Main thread
+
                 withContext(Dispatchers.Main) {
                     restartApp(context)
                 }
@@ -1668,20 +1902,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         android.os.Process.killProcess(android.os.Process.myPid())
     }
 
-
     // CALCULATED STATES
-    
+
     val activeBudgetBooks: StateFlow<List<BudgetBook>> = budgetBooks
         .map { list -> list.filter { !it.isClosed } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Active Budget Book Object
     val activeBudgetBook: StateFlow<BudgetBook?> = combine(budgetBooks, selectedBudgetBookId) { books, id ->
         books.find { it.id == id } ?: books.find { it.isDefault } ?: books.firstOrNull()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    // Filtered Transactions for Transactions tab (Optimized filtering logic)
-    // Debounced search query to avoid fuzzy search thrashing on every keystroke
     private val debouncedSearchQuery: StateFlow<String> = _searchQuery
         .debounce(300.milliseconds)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
@@ -1690,7 +1920,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         allTransactions,
         selectedBudgetBookId,
         _transactionsCalendar,
-        _filterDateRange,
+        _transactionsCustomRange,
         _filterAccountIds,
         _filterCategoryNames,
         debouncedSearchQuery,
@@ -1700,7 +1930,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val txs = args[0] as List<Transaction>
         val bookId = args[1] as Long
         val cal = args[2] as Calendar
-        val dateRange = args[3] as Pair<Long, Long>?
+        val customRange = args[3] as Pair<Long, Long>?
         val accountIds = args[4] as Set<Long>
         val categoryNames = args[5] as Set<String>
         val query = args[6] as String
@@ -1709,97 +1939,101 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (txs.isEmpty()) return@combine emptyList<Transaction>()
 
-        // Pre-calculate date range for non-custom filters
-        val (periodStartMs, periodEndMs) = if (dateRange != null) {
-            dateRange.first to dateRange.second
+        val (periodStartMs, periodEndMs) = if (customRange != null) {
+            customRange.first to customRange.second
         } else {
             val start = (cal.clone() as Calendar).apply {
-                set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
             }
             when (currentViewMode) {
-                ViewMode.DAILY, ViewMode.MONTHLY, ViewMode.CYCLE -> {
+                ViewMode.DAILY, ViewMode.CYCLE -> {
                     start.set(Calendar.DAY_OF_MONTH, 1)
-                    val end = (start.clone() as Calendar).apply { add(Calendar.MONTH, 1); add(Calendar.MILLISECOND, -1) }
+                    val end = (start.clone() as Calendar).apply {
+                        add(Calendar.MONTH, 1)
+                        add(Calendar.MILLISECOND, -1)
+                    }
+                    start.timeInMillis to end.timeInMillis
+                }
+                ViewMode.MONTHLY, ViewMode.YEARLY -> {
+                    start.set(Calendar.DAY_OF_YEAR, 1)
+                    val end = (start.clone() as Calendar).apply {
+                        add(Calendar.YEAR, 1)
+                        add(Calendar.MILLISECOND, -1)
+                    }
                     start.timeInMillis to end.timeInMillis
                 }
                 ViewMode.WEEKLY -> {
                     start.set(Calendar.DAY_OF_WEEK, start.firstDayOfWeek)
-                    val end = (start.clone() as Calendar).apply { add(Calendar.DATE, 7); add(Calendar.MILLISECOND, -1) }
-                    start.timeInMillis to end.timeInMillis
-                }
-                ViewMode.YEARLY -> {
-                    start.set(Calendar.DAY_OF_YEAR, 1)
-                    val end = (start.clone() as Calendar).apply { add(Calendar.YEAR, 1); add(Calendar.MILLISECOND, -1) }
+                    val end = (start.clone() as Calendar).apply {
+                        add(Calendar.DATE, 7)
+                        add(Calendar.MILLISECOND, -1)
+                    }
                     start.timeInMillis to end.timeInMillis
                 }
                 ViewMode.CALENDAR -> {
-                    // Show 42 days grid range
                     start.set(Calendar.DAY_OF_MONTH, 1)
                     val offset = (start.get(Calendar.DAY_OF_WEEK) - start.firstDayOfWeek + 7) % 7
                     start.add(Calendar.DAY_OF_MONTH, -offset)
-                    val end = (start.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, 42); add(Calendar.MILLISECOND, -1) }
+                    val end = (start.clone() as Calendar).apply {
+                        add(Calendar.DAY_OF_MONTH, 42)
+                        add(Calendar.MILLISECOND, -1)
+                    }
                     start.timeInMillis to end.timeInMillis
                 }
             }
         }
-        
+
         txs.filter { tx ->
-            // Budget Book Filter: Match current book or global (-1L)
-            // If current bookId is -1L, we show everything (global and book-specific)
             if (bookId != -1L && tx.linkedBudgetBookId != bookId && tx.linkedBudgetBookId != -1L) return@filter false
-            
-            // Period Filter
+
             if (tx.dateTime < periodStartMs || tx.dateTime > periodEndMs) return@filter false
-            
-            // Account Filter
-            val matchesAccount = accountIds.isEmpty() || accountIds.contains(tx.linkedAccountId) || (tx.toAccountId != null && accountIds.contains(tx.toAccountId))
+
+            val matchesAccount = accountIds.isEmpty() ||
+                    accountIds.contains(tx.linkedAccountId) ||
+                    (tx.toAccountId != null && accountIds.contains(tx.toAccountId))
             if (!matchesAccount) return@filter false
-            
-            // Category Filter
+
             val matchesCategory = tx.matchesCategoryFilter(categoryNames)
             if (!matchesCategory) return@filter false
 
-            // Transaction Type Filter
             val matchesType = transactionTypes.isEmpty() || transactionTypes.contains(tx.type)
             if (!matchesType) return@filter false
 
-            // Search Query — handled by fuzzy filtering + ranking after all other filters
             true
-        }
-        // --- Search fuzzy filtering and ranking ---
-        .let { prefiltered ->
+        }.let { prefiltered ->
             if (query.isBlank()) {
                 prefiltered.sortedByDescending { it.dateTime }
             } else {
-                // Score each transaction: 1.0 = exact substring match, < 1.0 = fuzzy
                 prefiltered.map { tx ->
-                    tx to FuzzySearch.similarity(query, "${tx.description} ${tx.category} ${tx.subCategory.orEmpty()} ${tx.note.orEmpty()}")
+                    tx to FuzzySearch.similarity(
+                        query,
+                        "${tx.description} ${tx.category} ${tx.subCategory.orEmpty()} ${tx.note.orEmpty()}"
+                    )
                 }
-                .filter { (_, score) ->
-                    score >= FuzzySearch.DEFAULT_THRESHOLD
-                }
-                .sortedWith(
-                    compareByDescending<Pair<Transaction, Double>> { it.second }
-                        .thenByDescending { it.first.dateTime }
-                )
-                .map { it.first }
+                    .filter { (_, score) -> score >= FuzzySearch.DEFAULT_THRESHOLD }
+                    .sortedWith(
+                        compareByDescending<Pair<Transaction, Double>> { it.second }
+                            .thenByDescending { it.first.dateTime }
+                    )
+                    .map { it.first }
             }
         }
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Decoupled flow for Home Screen (Optimized: No Calendar creation in loop)
+    // Home uses its own calendar
     val homeFilteredTransactions: StateFlow<List<Transaction>> = combine(
         allTransactions,
         selectedBudgetBookId,
-        _transactionsCalendar
+        _homeCalendar
     ) { txs, bookId, cal ->
         val startCal = (cal.clone() as Calendar).apply {
             set(Calendar.DAY_OF_MONTH, 1)
             set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
         }
-        val endCal = (startCal.clone() as Calendar).apply {
-            add(Calendar.MONTH, 1)
-        }
+        val endCal = (startCal.clone() as Calendar).apply { add(Calendar.MONTH, 1) }
         val startMs = startCal.timeInMillis
         val endMs = endCal.timeInMillis
 
@@ -1807,24 +2041,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val bookMatch = bookId == -1L || tx.linkedBudgetBookId == bookId || tx.linkedBudgetBookId == -1L
             bookMatch && tx.dateTime >= startMs && tx.dateTime < endMs
         }.sortedWith(
-            compareByDescending<Transaction> { 
+            compareByDescending<Transaction> {
                 val c = Calendar.getInstance().apply { timeInMillis = it.dateTime }
                 c.set(Calendar.HOUR_OF_DAY, 0); c.set(Calendar.MINUTE, 0)
                 c.set(Calendar.SECOND, 0); c.set(Calendar.MILLISECOND, 0)
                 c.timeInMillis
             }.thenBy { it.isGeneratedFromRecurrence }
-             .thenByDescending { it.dateTime }
+                .thenByDescending { it.dateTime }
         )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Current month totals for active book (Now always current month for Home)
     val currentMonthSummary: StateFlow<PeriodSummary> = homeFilteredTransactions.map { txs ->
         val income = txs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
         val expense = txs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
         PeriodSummary(income, expense, income - expense)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PeriodSummary(0.0, 0.0, 0.0))
 
-    // All-time transactions for the active Budget Book
     val budgetBookAllTimeTransactions: StateFlow<List<Transaction>> = combine(
         allTransactions, selectedBudgetBookId
     ) { txs, bookId ->
@@ -1837,10 +2069,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         reps.filter { bookId == -1L || it.linkedBudgetBookId == bookId || it.linkedBudgetBookId == -1L }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Filtered Account list: accounts are irrespective of budget books
     val filteredAccounts: StateFlow<List<Account>> = allAccounts
 
-    // Account Summary details matching screen's period
     fun computeAccountSummaryForPeriod(accountId: Long, month: Int, year: Int): Flow<AccountSummary> = allTransactions.map { txs ->
         val accTxs = txs.filter { tx ->
             val txCal = Calendar.getInstance().apply { timeInMillis = tx.dateTime }
@@ -1848,20 +2078,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     txCal.get(Calendar.MONTH) == month &&
                     txCal.get(Calendar.YEAR) == year
         }
-        val income = accTxs.filter { ((it.type == "INCOME" && it.linkedAccountId == accountId) || (it.type == "TRANSFER" && it.toAccountId == accountId)) && !it.isBalanceCorrection }.sumOf { it.amount }
-        val expense = accTxs.filter { ((it.type == "EXPENSE" && it.linkedAccountId == accountId) || (it.type == "TRANSFER" && it.linkedAccountId == accountId)) && !it.isBalanceCorrection }.sumOf { it.amount }
+        val income = accTxs.filter {
+            ((it.type == "INCOME" && it.linkedAccountId == accountId) ||
+                    (it.type == "TRANSFER" && it.toAccountId == accountId)) && !it.isBalanceCorrection
+        }.sumOf { it.amount }
+
+        val expense = accTxs.filter {
+            ((it.type == "EXPENSE" && it.linkedAccountId == accountId) ||
+                    (it.type == "TRANSFER" && it.linkedAccountId == accountId)) && !it.isBalanceCorrection
+        }.sumOf { it.amount }
+
         AccountSummary(income, expense, income - expense, accTxs)
     }
 
-    // Account Summary details based on billing cycle (exclusive for credit cards)
     fun computeCreditCardLifecycleSummary(account: Account): Flow<CreditCardBillingSummary> = allTransactions.map { txs ->
-        // Include both transactions FROM the account and TO the account (for transfers)
         val cardTxs = txs.filter { it.linkedAccountId == account.id || it.toAccountId == account.id }
-        
+
         val now = Calendar.getInstance()
         val today = now.get(Calendar.DAY_OF_MONTH)
 
-        // Find the start of the current cycle
         val currentCycleStart = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
             if (today >= account.billingCycleStartDay) {
@@ -1873,7 +2108,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val prevCycleEndMs = currentCycleStart.timeInMillis - 1
-        
+
         fun getNetDebt(list: List<Transaction>): Double {
             var debt = -account.initialBalance
             list.forEach { tx ->
@@ -1890,38 +2125,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return debt
         }
 
-        // 1. Debt from all previous cycles (Statement Balance)
         val statementDebt = getNetDebt(cardTxs.filter { it.dateTime <= prevCycleEndMs })
-        
-        // 2. Reductions made in the current cycle
+
         val currentCycleReductions = cardTxs.filter { it.dateTime >= currentCycleStart.timeInMillis }.sumOf { tx ->
             if (tx.toAccountId == account.id && tx.type == "TRANSFER") tx.amount
             else if (tx.linkedAccountId == account.id && tx.type == "INCOME") tx.amount
             else 0.0
         }
-        
-        // 3. New spending in the current cycle (Expenses & Transfers from card minus Incomes)
-        val cycleSpends = cardTxs.filter { 
-            it.dateTime >= currentCycleStart.timeInMillis && 
-            it.linkedAccountId == account.id && 
-            (it.type == "EXPENSE" || it.type == "TRANSFER") &&
-            !it.isBalanceCorrection
+
+        val cycleSpends = cardTxs.filter {
+            it.dateTime >= currentCycleStart.timeInMillis &&
+                    it.linkedAccountId == account.id &&
+                    (it.type == "EXPENSE" || it.type == "TRANSFER") &&
+                    !it.isBalanceCorrection
         }.sumOf { it.amount }
 
         val cycleIncomes = cardTxs.filter {
             it.dateTime >= currentCycleStart.timeInMillis &&
-            it.linkedAccountId == account.id &&
-            it.type == "INCOME" &&
-            !it.isBalanceCorrection
+                    it.linkedAccountId == account.id &&
+                    it.type == "INCOME" &&
+                    !it.isBalanceCorrection
         }.sumOf { it.amount }
-
-        val currentCycleSpend = cycleSpends - cycleIncomes
 
         val totalSignedDebt = getNetDebt(cardTxs)
         val payableVal = maxOf(0.0, minOf(totalSignedDebt, statementDebt - currentCycleReductions))
         val outstandingVal = totalSignedDebt
 
-        // Transactions for display
         val outstandingTxs = cardTxs.filter { it.dateTime >= currentCycleStart.timeInMillis }
         val prevCycleStart = (currentCycleStart.clone() as Calendar).apply { add(Calendar.MONTH, -1) }
         val prevCycleTxs = cardTxs.filter { it.dateTime >= prevCycleStart.timeInMillis && it.dateTime <= prevCycleEndMs }
@@ -1938,22 +2167,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun computeCreditCardInsights(account: Account, filterRange: Pair<Long, Long>? = null): Flow<CreditCardDetailedInsights> = allTransactions.map { txs ->
         val cardTxs = txs.filter { it.linkedAccountId == account.id || it.toAccountId == account.id }
-        
+
         val now = Calendar.getInstance()
         val today = now.get(Calendar.DAY_OF_MONTH)
 
-        // 1. Cycle Window Logic (Default Current Cycle)
         val currentCycleStart = getCycleStart(account, 0)
-        val currentCycleEnd = (currentCycleStart.clone() as Calendar).apply { 
+        val currentCycleEnd = (currentCycleStart.clone() as Calendar).apply {
             add(Calendar.MONTH, 1)
             add(Calendar.MILLISECOND, -1)
         }
 
         val cycleStartMs = currentCycleStart.timeInMillis
         val cycleEndMs = currentCycleEnd.timeInMillis
-        val prevCycleEndMs = cycleStartMs - 1
 
-        // Common Signed Balance Helper: Debt is Positive, Credit is Negative
         fun calculateSignedBalance(transactions: List<Transaction>): Double {
             return transactions.sumOf { tx ->
                 if (tx.linkedAccountId == account.id) {
@@ -1968,72 +2194,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Apply filter range if provided for summary stats, otherwise use current cycle
         val summaryStartMs = filterRange?.first ?: cycleStartMs
         val summaryEndMs = filterRange?.second ?: cycleEndMs
         val summaryTxs = cardTxs.filter { it.dateTime in summaryStartMs..summaryEndMs }
 
-        // 2. BILLED SPEND (Filtered: includes EXPENSE and TRANSFER from card, minus INCOME on card)
-        val cycleSpends = summaryTxs.filter { 
-            it.linkedAccountId == account.id && 
-            (it.type == "EXPENSE" || it.type == "TRANSFER") &&
-            !it.isBalanceCorrection
+        val cycleSpends = summaryTxs.filter {
+            it.linkedAccountId == account.id &&
+                    (it.type == "EXPENSE" || it.type == "TRANSFER") &&
+                    !it.isBalanceCorrection
         }.sumOf { it.amount }
 
-       /* val cycleIncomes = summaryTxs.filter {
-            it.linkedAccountId == account.id && it.type == "INCOME"
+        val cyclePayments = summaryTxs.filter {
+            it.toAccountId == account.id && it.type == "TRANSFER" && it.isCreditCardPayment
         }.sumOf { it.amount }
-        */
 
-        //val currentCycleNetSpend = cycleSpends - cycleIncomes
-
-
-        // 3. REDUCTIONS (Filtered)
-        val cyclePayments = summaryTxs.filter { it.toAccountId == account.id && it.type == "TRANSFER" && it.isCreditCardPayment }.sumOf { it.amount }
-        val cycleCashback = summaryTxs.filter { 
-            it.linkedAccountId == account.id && it.type == "INCOME" && it.category == "Cashback"
-        }.sumOf { it.amount }
-        val cycleRefunds = summaryTxs.filter { 
-            it.linkedAccountId == account.id && it.type == "INCOME" && (it.category == "Refund" || it.category == "Refunds")
-        }.sumOf { it.amount }
-        
         val totalReductionThisCycle = summaryTxs.sumOf { tx ->
             if (tx.toAccountId == account.id && tx.type == "TRANSFER") tx.amount
             else if (tx.linkedAccountId == account.id && tx.type == "INCOME") tx.amount
             else 0.0
         }
 
-        // 4. OUTSTANDING NOW (Cumulative up to range end)
         val initialDebt = -account.initialBalance
         val carryForwardSignedBalance = initialDebt + calculateSignedBalance(cardTxs.filter { it.dateTime < summaryStartMs })
         val totalSignedBalance = initialDebt + calculateSignedBalance(cardTxs)
         val outstandingNow = totalSignedBalance
 
-        // 5. PAYABLE BALANCE
         val payableVal = maxOf(0.0, minOf(outstandingNow, carryForwardSignedBalance - totalReductionThisCycle))
 
-        // 6. FEE WAIVER PROGRESS (Yearly)
         var yearlyEligibleSpend = 0.0
         var isFeeThresholdReached = false
         var daysRemaining = 0
-        
+
         if (account.trackFeeWaiver && account.feeCycleStartDate != null && account.feeWaiverThreshold != null) {
             val (feeStart, feeEndMs) = calculateCurrentFeeCycleRange(account.feeCycleStartDate!!)
-            
+
             val periodTxs = cardTxs.filter { it.dateTime in feeStart until feeEndMs }
             val qualifyingExpenses = periodTxs.filter { isFeeWaiverQualifying(it, account.id) }.sumOf { it.amount }
             val qualifyingRefunds = periodTxs.filter { isFeeWaiverRefund(it, account.id) }.sumOf { it.amount }
-            
+
             yearlyEligibleSpend = maxOf(0.0, qualifyingExpenses - qualifyingRefunds)
             isFeeThresholdReached = yearlyEligibleSpend >= account.feeWaiverThreshold!!
-            
+
             daysRemaining = maxOf(0, ((feeEndMs - System.currentTimeMillis()) / (24 * 60 * 60 * 1000)).toInt())
         }
 
         val lastPayment = summaryTxs.filter { it.toAccountId == account.id && it.type == "TRANSFER" && it.isCreditCardPayment }
             .maxByOrNull { it.dateTime }?.dateTime
-
-        val isGracePeriod = today > account.billingCycleEndDay
 
         CreditCardDetailedInsights(
             currentCycleSpend = cycleSpends,
@@ -2049,99 +2255,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastPaymentDate = lastPayment,
             cycleStartDate = summaryStartMs,
             cycleEndDate = summaryEndMs,
-            isGracePeriod = isGracePeriod
+            isGracePeriod = today > account.billingCycleEndDay
         )
     }
 
-    fun getPaymentHistory(accountId: Long, filterRange: Pair<Long, Long>? = null): Flow<List<PaymentHistoryItem>> = combine(allTransactions, allAccounts) { txs, accs ->
-        val cardTxs = txs.filter { it.linkedAccountId == accountId || it.toAccountId == accountId }
-        
-        val history = mutableListOf<PaymentHistoryItem>()
-        
-        cardTxs.forEach { tx ->
-            if (filterRange != null && (tx.dateTime < filterRange.first || tx.dateTime > filterRange.second)) return@forEach
+    fun getPaymentHistory(accountId: Long, filterRange: Pair<Long, Long>? = null): Flow<List<PaymentHistoryItem>> =
+        combine(allTransactions, allAccounts) { txs, accs ->
+            val cardTxs = txs.filter { it.linkedAccountId == accountId || it.toAccountId == accountId }
 
-            if (tx.toAccountId == accountId && tx.type == "TRANSFER" && tx.isCreditCardPayment) {
-                val sourceAcc = accs.find { it.id == tx.linkedAccountId }?.name ?: "Unknown"
-                history.add(PaymentHistoryItem(tx.id, tx.dateTime, tx.amount, "PAYMENT", sourceAcc, tx.description))
-            } else if (tx.linkedAccountId == accountId && tx.type == "INCOME" && (tx.category == "Cashback" || tx.category == "Refund" || tx.category == "Refunds")) {
-                history.add(PaymentHistoryItem(tx.id, tx.dateTime, tx.amount, "CREDIT", tx.category, tx.description))
+            val history = mutableListOf<PaymentHistoryItem>()
+
+            cardTxs.forEach { tx ->
+                if (filterRange != null && (tx.dateTime < filterRange.first || tx.dateTime > filterRange.second)) return@forEach
+
+                if (tx.toAccountId == accountId && tx.type == "TRANSFER" && tx.isCreditCardPayment) {
+                    val sourceAcc = accs.find { it.id == tx.linkedAccountId }?.name ?: "Unknown"
+                    history.add(PaymentHistoryItem(tx.id, tx.dateTime, tx.amount, "PAYMENT", sourceAcc, tx.description))
+                } else if (tx.linkedAccountId == accountId && tx.type == "INCOME" &&
+                    (tx.category == "Cashback" || tx.category == "Refund" || tx.category == "Refunds")
+                ) {
+                    history.add(PaymentHistoryItem(tx.id, tx.dateTime, tx.amount, "CREDIT", tx.category, tx.description))
+                }
             }
-        }
-        
-        history.sortedByDescending { it.date }
-    }
 
-    // Account balance calculation for all accounts
-    // Optimized balance calculation: One pass over transactions instead of N
-    // Account balance calculation for all accounts
-    // Uses shared pure calculator so unit tests and UI share the same logic
+            history.sortedByDescending { it.date }
+        }
+
     val accountBalances: StateFlow<Map<Long, Double>> = combine(allTransactions, allAccounts, allGiftCards) { txs, accs, giftCards ->
         AccountUtils.calculateAccountBalances(accs, txs, giftCards)
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     fun getAccountBalanceFlow(accountId: Long): Flow<Double> = accountBalances.map { it[accountId] ?: 0.0 }
 
-    /**
-     * Daily closing balances for ALL accounts, keyed by [accountId][dateMs].
-     *
-     * COMPUTATION DIRECTION: Chronological (oldest-to-newest), starting from each
-     * account's opening balance. The result maps each day's midnight timestamp to
-     * the running balance *after* applying that day's transactions.
-     *
-     * INCLUDES ALL ENTRY TYPES): Transfers, Balance Corrections, recurring
-     * transactions — every entry that modifies the account balance.
-     *
-     * FILTER INDEPENDENCE: This Flow uses the unfiltered allTransactions list.
-     * The per-day "net total" on the UI may reflect user-applied filters, but
-     * the displayed balance here always reflects the TRUE full account balance.
-     *
-     * CREDIT CARD SIGN CONVENTION: For credit cards, the balance naturally
-     * reflects debt (positive = owed, negative = credit/overpayment). The caller
-     * inverts the color convention for display (red = debt, green = credit).
-     */
     val dailyClosingBalances: StateFlow<Map<Long, Map<Long, Double>>> = combine(allTransactions, allAccounts) { txs, accs ->
         val result = mutableMapOf<Long, MutableMap<Long, Double>>()
 
         accs.forEach { account ->
-            // Get all transactions for this account (including transfers both ways)
             val accountTxs = txs
                 .filter { it.linkedAccountId == account.id || it.toAccountId == account.id }
-                .sortedBy { it.dateTime } // chronological
+                .sortedBy { it.dateTime }
 
             val dateBalances = mutableMapOf<Long, Double>()
-            // Seed: ALL transactions from epoch until today contribute from opening balance
             var running = account.initialBalance
 
             if (accountTxs.isEmpty()) {
-                // No transactions at all: every day balance = opening balance
                 result[account.id] = dateBalances
                 return@forEach
             }
 
-            // Group chronologically sorted txs by day
             var currentDay: Long? = null
             var dayRunning = running
 
             accountTxs.forEach { tx ->
                 val txDay = getDateKeyMs(tx.dateTime)
 
-                // When we hit a new day, store previous day's closing balance
                 if (currentDay != null && currentDay != txDay) {
                     dateBalances[currentDay!!] = dayRunning
                 }
                 if (currentDay == null || currentDay != txDay) {
-                    // First transaction of a new day: start from running balance
                     currentDay = txDay
                     dayRunning = running
                 }
 
-                // Apply transaction delta
                 dayRunning += getTransactionDelta(tx, account.id)
                 running += getTransactionDelta(tx, account.id)
             }
-            // Store the last day's closing balance
             if (currentDay != null) {
-                dateBalances[currentDay] = dayRunning
+                dateBalances[currentDay!!] = dayRunning
             }
 
             result[account.id] = dateBalances
@@ -2149,32 +2329,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         result
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    /**
-     * Returns this transaction's net effect on the given account's balance.
-     * Positive = increases balance (reduces debt for CC)), negative = decreases balance.
-     *
-     * For TRANSFER out of this account: -amount {outflow}
-     * For TRANSFER into this account: +amount {inflow}
-     * For EXPENSE: -amount
-     * For INCOME in linked account: +amount
-     */
     private fun getTransactionDelta(tx: Transaction, accountId: Long): Double {
         return when {
-            // This account is source
             tx.linkedAccountId == accountId -> when (tx.type) {
                 "INCOME" -> tx.amount
                 "EXPENSE", "TRANSFER" -> -tx.amount
                 else -> 0.0
             }
-            // This account is destination (transfer receiver)
             tx.toAccountId == accountId && tx.type == "TRANSFER" -> tx.amount
             else -> 0.0
         }
     }
 
-    /**
-     * Truncates epoch millis to midnight of that day.
-     */
     private fun getDateKeyMs(epochMs: Long): Long {
         val cal = Calendar.getInstance().apply { timeInMillis = epochMs }
         cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -2184,13 +2350,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return cal.timeInMillis
     }
 
-    /**
-     * Convenience: get daily balances for a specific account
-     */
     fun getDailyBalancesForAccount(accountId: Long): Flow<Map<Long, Double>> =
         dailyClosingBalances.map { it[accountId] ?: emptyMap() }
 
-    // Amount I owe: Sum of net liabilities across all Credit Card accounts
     val totalAmountOwed: StateFlow<Double> = combine(
         allAccounts, allTransactions
     ) { accs, txs ->
@@ -2223,9 +2385,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         var totalOutstanding = 0.0
         var totalPayable = 0.0
-        
-        val now = Calendar.getInstance()
-        val today = now.get(Calendar.DAY_OF_MONTH)
 
         creditCards.forEach { account ->
             val allCardTxs = txs.filter { it.linkedAccountId == account.id || it.toAccountId == account.id }
@@ -2235,7 +2394,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val initialDebt = -account.initialBalance
             var cardTotalSignedBalance = initialDebt
             var carryForwardSignedBalance = initialDebt
-            
+
             allCardTxs.forEach { tx ->
                 val delta = if (tx.linkedAccountId == account.id) {
                     when (tx.type) {
@@ -2246,13 +2405,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (tx.toAccountId == account.id && tx.type == "TRANSFER") {
                     -tx.amount
                 } else 0.0
-                
+
                 cardTotalSignedBalance += delta
                 if (tx.dateTime < cycleStartMs) {
                     carryForwardSignedBalance += delta
                 }
             }
-            
+
             val currentCycleReductions = allCardTxs.filter { it.dateTime >= cycleStartMs }.sumOf { tx ->
                 if (tx.toAccountId == account.id && tx.type == "TRANSFER") tx.amount
                 else if (tx.linkedAccountId == account.id && tx.type == "INCOME") tx.amount
@@ -2265,13 +2424,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         Pair(totalOutstanding, totalPayable)
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Pair(0.0, 0.0))
 
-    // ALL ACCOUNTS statistics (regardless of active budget book)
     val accountsGlobalSummary: StateFlow<PeriodSummary> = combine(
         allTransactions, _accountsCalendar
     ) { txs, cal ->
         val month = cal.get(Calendar.MONTH)
         val year = cal.get(Calendar.YEAR)
-        
+
         val currentTxs = txs.filter { tx ->
             val txCal = Calendar.getInstance().apply { timeInMillis = tx.dateTime }
             txCal.get(Calendar.MONTH) == month && txCal.get(Calendar.YEAR) == year
@@ -2288,7 +2446,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .sumOf { maxOf(0.0, -(balances[it.id] ?: 0.0)) }
         val creditCredits = accs.filter { it.isCreditCard }
             .sumOf { maxOf(0.0, balances[it.id] ?: 0.0) }
-        
+
         NetWorthSummary(
             netWorth = assets + creditCredits - creditDues,
             totalAssets = assets + creditCredits,
@@ -2309,38 +2467,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val reps = allRepetitiveTransactions.value
         val books = budgetBooks.value
         val giftCards = allGiftCards.value
-        
+
         val builder = StringBuilder()
-        // Header
         builder.append("Date,Amount,Type,Category,Subcategory,Description,AccountName,ToAccountName,BudgetBookName,IsRecurringTemplate,Frequency,Interval,ReflectionTiming,EndDate,Occurrences,DayOfWeek,DayOfMonth,IsCcPayment,GiftCardCode,GiftCardBrand,GiftCardCustomBrand,GiftCardAmount,GiftCardPurchaseDate,GiftCardValidity,GiftCardIsUsed,GiftCardUsedDate,GiftCardNote\n")
-        
+
         val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-        
-        // Export Regular Transactions
+
         txs.forEach { tx ->
             val acc = accs.find { it.id == tx.linkedAccountId }?.name ?: ""
             val toAcc = accs.find { it.id == tx.toAccountId }?.name ?: ""
             val book = books.find { it.id == tx.linkedBudgetBookId }?.name ?: ""
             val dateStr = df.format(Date(tx.dateTime))
-            
+
             val gc = giftCards.find { it.id == tx.linkedGiftCardId }
             val gcData = if (gc != null) {
                 ",\"${gc.code}\",${gc.brand},\"${gc.customBrandName ?: ""}\",${gc.amount},${gc.purchaseDate},${gc.validityDays},${gc.isUsed},${gc.usedDate ?: ""},\"${(gc.note ?: "").replace("\"", "\"\"")}\""
             } else {
                 ",,,,,,,,,"
             }
-            
+
             builder.append("$dateStr,${tx.amount},${tx.type},\"${tx.category.replace("\"", "\"\"")}\",\"${(tx.subCategory ?: "").replace("\"", "\"\"")}\",\"${tx.description.replace("\"", "\"\"")}\",$acc,$toAcc,$book,false,,,,,,,${tx.isCreditCardPayment}${gcData}\n")
         }
 
-        // Export Recurring Templates
         reps.forEach { rep ->
             val acc = accs.find { it.id == rep.linkedAccountId }?.name ?: ""
             val toAcc = accs.find { it.id == rep.toAccountId }?.name ?: ""
             val book = books.find { it.id == rep.linkedBudgetBookId }?.name ?: ""
             val dateStr = df.format(Date(rep.startDate))
             val endStr = if (rep.endDate != null) df.format(Date(rep.endDate)) else ""
-            
+
             val gc = giftCards.find { it.id == rep.linkedGiftCardId }
             val gcData = if (gc != null) {
                 ",\"${gc.code}\",${gc.brand},\"${gc.customBrandName ?: ""}\",${gc.amount},${gc.purchaseDate},${gc.validityDays},${gc.isUsed},${gc.usedDate ?: ""},\"${(gc.note ?: "").replace("\"", "\"\"")}\""
@@ -2351,18 +2506,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             builder.append("$dateStr,${rep.amount},${rep.type},\"${rep.category.replace("\"", "\"\"")}\",\"${(rep.subCategory ?: "").replace("\"", "\"\"")}\",\"${rep.description.replace("\"", "\"\"")}\",$acc,$toAcc,$book,true,${rep.frequency},${rep.interval},${rep.reflectionTiming},$endStr,${rep.occurrences ?: ""},${rep.dayOfWeek ?: ""},${rep.dayOfMonth ?: ""},${rep.isCreditCardPayment}${gcData}\n")
         }
 
-        // Export Standalone Gift Cards (those not linked to any transaction or template)
         val linkedGcIds = (txs.mapNotNull { it.linkedGiftCardId } + reps.mapNotNull { it.linkedGiftCardId }).toSet()
         val standaloneGcs = giftCards.filter { it.id !in linkedGcIds }
-        
+
         standaloneGcs.forEach { gc ->
             val acc = accs.find { it.id == gc.linkedAccountId }?.name ?: ""
             val dateStr = df.format(Date(gc.purchaseDate))
             val gcData = ",\"${gc.code}\",${gc.brand},\"${gc.customBrandName ?: ""}\",${gc.amount},${gc.purchaseDate},${gc.validityDays},${gc.isUsed},${gc.usedDate ?: ""},\"${(gc.note ?: "").replace("\"", "\"\"")}\""
-            
+
             builder.append("$dateStr,${gc.amount},GIFT_CARD,\"\",,\"Gift Card: ${gc.code}\",$acc,,,\"\",,,,,,,,${gcData}\n")
         }
-        
+
         return builder.toString()
     }
 
@@ -2370,16 +2524,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val lines = csvData.split("\n")
             if (lines.size <= 1) return@launch
-            
+
             val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
             val accs = allAccounts.value
             val books = budgetBooks.value
-            
+
             for (i in 1 until lines.size) {
                 val line = lines[i].trim()
                 if (line.isEmpty()) continue
-                
-                // Robust CSV splitting to handle commas within quotes
+
                 val parts = mutableListOf<String>()
                 var currentPart = StringBuilder()
                 var inQuotes = false
@@ -2394,15 +2547,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 parts.add(currentPart.toString())
-                
+
                 if (parts.size < 8) {
                     Log.e("Import", "Skipping line $i: expected at least 8 parts, found ${parts.size}")
                     continue
                 }
-                
+
                 try {
-                    // Try multiple date formats for better user experience
-                    val dateStr = parts[0].trim().replace("\\s+".toRegex(), " ") // Normalize spaces
+                    val dateStr = parts[0].trim().replace("\\s+".toRegex(), " ")
                     val fallbackFormats = listOf(
                         "dd-MM-yyyy hh:mm:ss a",
                         "MM-dd-yyyy hh:mm:ss a",
@@ -2413,14 +2565,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "dd-MM",
                         "MM-dd"
                     )
-                    
+
                     var parsedDate: Date? = null
                     for (format in fallbackFormats) {
                         try {
                             val sdf = SimpleDateFormat(format, Locale.US)
                             parsedDate = sdf.parse(dateStr)
                             if (parsedDate != null) {
-                                // If short format like dd-MM, default to current year
                                 if (format == "dd-MM" || format == "MM-dd") {
                                     val cal = Calendar.getInstance()
                                     val currentYear = cal.get(Calendar.YEAR)
@@ -2430,38 +2581,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 break
                             }
-                        } catch (e: Exception) { /* continue */ }
+                        } catch (_: Exception) { }
                     }
-                    
+
                     val date = parsedDate?.time ?: System.currentTimeMillis()
                     val amount = parts[1].trim().toDoubleOrNull() ?: 0.0
                     val type = parts[2].trim().uppercase()
-                    
-                    // Skip empty/malformed rows (common in spreadsheet exports)
+
                     if (amount == 0.0 && type.isEmpty() && parts[3].trim().isEmpty()) continue
                     if (!listOf("INCOME", "EXPENSE", "TRANSFER", "GIFT_CARD").contains(type)) continue
 
-                    // Match category more robustly
                     val rawCategory = parts[3].trim()
                     val matchedCategory = allCategories.value.find { it.name.equals(rawCategory, ignoreCase = true) }
                     val categoryName = matchedCategory?.name ?: rawCategory
-                    
-                    val subCategory = if (parts.size > 4) parts[4].trim().ifEmpty { null } else null
 
+                    val subCategory = if (parts.size > 4) parts[4].trim().ifEmpty { null } else null
                     val description = if (parts.size > 5) parts[5].trim() else ""
                     val accName = if (parts.size > 6) parts[6].trim() else ""
                     val toAccName = if (parts.size > 7) parts[7].trim() else ""
                     val bookName = if (parts.size > 8) parts[8].trim() else ""
-                    
+
                     val isRecurringTemplate = if (parts.size > 9) parts[9].trim().toBoolean() else false
                     val isCcPayment = if (parts.size > 17) parts[17].trim().toBoolean() else false
-                    
-                    val accId = accs.find { it.name.equals(accName, ignoreCase = true) }?.id 
-                        ?: accs.firstOrNull { it.type == "CASH" }?.id 
+
+                    val accId = accs.find { it.name.equals(accName, ignoreCase = true) }?.id
+                        ?: accs.firstOrNull { it.type == "CASH" }?.id
                         ?: accs.firstOrNull()?.id ?: -1L
-                        
+
                     val toAccId = if (toAccName.isNotEmpty()) accs.find { it.name.equals(toAccName, ignoreCase = true) }?.id else null
-                    
+
                     val bookId = if (type == "TRANSFER") {
                         books.find { it.isDefault }?.id ?: books.firstOrNull()?.id ?: -1L
                     } else {
@@ -2473,13 +2621,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val interval = if (parts.size > 11) parts[11].trim().toIntOrNull() ?: 1 else 1
                         val reflectionTiming = if (parts.size > 12) parts[12].trim() else "ON_DATE"
                         val endDate = if (parts.size > 13 && parts[13].isNotEmpty()) {
-                            try { df.parse(parts[13])?.time } catch (e: Exception) { null }
+                            try { df.parse(parts[13])?.time } catch (_: Exception) { null }
                         } else null
                         val occurrences = if (parts.size > 14) parts[14].trim().toIntOrNull() else null
                         val dayOfWeek = if (parts.size > 15) parts[15].trim().toIntOrNull() else null
                         val dayOfMonth = if (parts.size > 16) parts[16].trim().toIntOrNull() else null
-                        
-                        // Gift Card handling
+
                         var linkedGiftCardId: Long? = null
                         if (parts.size >= 27 && parts[18].isNotBlank()) {
                             val gcCode = parts[18].trim()
@@ -2491,9 +2638,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val gcIsUsed = parts[24].trim().toBoolean()
                             val gcUsedDate = parts[25].trim().toLongOrNull()
                             val gcNote = parts[26].trim().ifEmpty { null }
-                            
+
                             val gcAccId = accs.find { it.name.equals(accName, ignoreCase = true) }?.id ?: accId
-                            
+
                             linkedGiftCardId = repository.insertGiftCard(
                                 GiftCard(
                                     linkedAccountId = gcAccId,
@@ -2510,9 +2657,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
 
-                        if (type == "GIFT_CARD") {
-                            // Already handled gift card insertion
-                        } else {
+                        if (type != "GIFT_CARD") {
                             repository.insertRepetitiveTransaction(
                                 RepetitiveTransaction(
                                     startDate = date,
@@ -2537,7 +2682,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     } else {
-                        // Gift Card handling for regular transactions
                         var linkedGiftCardId: Long? = null
                         if (parts.size >= 27 && parts[18].isNotBlank()) {
                             val gcCode = parts[18].trim()
@@ -2549,9 +2693,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val gcIsUsed = parts[24].trim().toBoolean()
                             val gcUsedDate = parts[25].trim().toLongOrNull()
                             val gcNote = parts[26].trim().ifEmpty { null }
-                            
+
                             val gcAccId = accs.find { it.name.equals(accName, ignoreCase = true) }?.id ?: accId
-                            
+
                             linkedGiftCardId = repository.insertGiftCard(
                                 GiftCard(
                                     linkedAccountId = gcAccId,
@@ -2568,9 +2712,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
 
-                        if (type == "GIFT_CARD") {
-                            // Already handled
-                        } else {
+                        if (type != "GIFT_CARD") {
                             repository.insertTransaction(
                                 Transaction(
                                     dateTime = date,
@@ -2593,26 +2735,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             generateRepetitiveTransactions(fromDateMs = 0L)
-            
+
             _isLoading.value = false
         }
     }
 
     fun exportDataToString(): String = exportTransactionsToCSV()
 
-    /**
-     * Determines if a transaction contributes to a credit card's annual fee-waiver spend.
-     * Both "EXPENSE" (purchases) and "TRANSFER" (transfers from card) qualify, excluding manual balance adjustments.
-     */
     fun isFeeWaiverQualifying(tx: Transaction, accountId: Long): Boolean {
-        return tx.linkedAccountId == accountId && 
-               (tx.type == "EXPENSE" || tx.type == "TRANSFER") && 
-               !tx.isBalanceCorrection
+        return tx.linkedAccountId == accountId &&
+                (tx.type == "EXPENSE" || tx.type == "TRANSFER") &&
+                !tx.isBalanceCorrection
     }
 
-    /**
-     * Toggles the closed status of an account.
-     */
     fun toggleAccountClosed(account: Account) {
         viewModelScope.launch {
             val updated = account.copy(isClosed = !account.isClosed, isActive = account.isClosed)
@@ -2620,23 +2755,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * Determines if a transaction is a refund that reduces a credit card's annual fee-waiver spend.
-     */
     fun isFeeWaiverRefund(tx: Transaction, accountId: Long): Boolean {
-        return tx.linkedAccountId == accountId && 
-               tx.type == "INCOME" && 
-               (tx.category == "Refund" || tx.category == "Refunds")
+        return tx.linkedAccountId == accountId &&
+                tx.type == "INCOME" &&
+                (tx.category == "Refund" || tx.category == "Refunds")
     }
 }
 
-/**
- * Calculates the active 1-year annual fee cycle range [startMs, endMs) for a credit card,
- * automatically rolling over every year based on the card's original fee cycle start date.
- */
 fun calculateCurrentFeeCycleRange(feeCycleStartDate: Long, nowMs: Long = System.currentTimeMillis()): Pair<Long, Long> {
     val anchorCal = Calendar.getInstance().apply { timeInMillis = feeCycleStartDate }
-    
+
     val startYear = anchorCal.get(Calendar.YEAR)
     val month = anchorCal.get(Calendar.MONTH)
     val day = anchorCal.get(Calendar.DAY_OF_MONTH)
@@ -2672,9 +2800,26 @@ fun calculateCurrentFeeCycleRange(feeCycleStartDate: Long, nowMs: Long = System.
     return Pair(currentCal.timeInMillis, nextCal.timeInMillis)
 }
 
-// Data holder classes
 data class PeriodSummary(val totalIncome: Double, val totalExpense: Double, val netBalance: Double)
 data class NetWorthSummary(val netWorth: Double, val totalAssets: Double, val totalCreditDues: Double)
-data class AccountSummary(val totalIncome: Double, val totalExpense: Double, val netBalance: Double, val transactions: List<Transaction>)
-data class CreditCardBillingSummary(val outstandingBalance: Double, val payableBalance: Double, val isGracePeriod: Boolean, val dueDateString: String, val outstandingTransactions: List<Transaction>, val payableTransactions: List<Transaction>)
-data class GroupedSummary(val label: String, val income: Double, val expense: Double, val net: Double, val dateRange: String)
+data class AccountSummary(
+    val totalIncome: Double,
+    val totalExpense: Double,
+    val netBalance: Double,
+    val transactions: List<Transaction>
+)
+data class CreditCardBillingSummary(
+    val outstandingBalance: Double,
+    val payableBalance: Double,
+    val isGracePeriod: Boolean,
+    val dueDateString: String,
+    val outstandingTransactions: List<Transaction>,
+    val payableTransactions: List<Transaction>
+)
+data class GroupedSummary(
+    val label: String,
+    val income: Double,
+    val expense: Double,
+    val net: Double,
+    val dateRange: String
+)

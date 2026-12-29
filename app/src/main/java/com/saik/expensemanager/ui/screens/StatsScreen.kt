@@ -33,6 +33,7 @@ import com.saik.expensemanager.data.model.Transaction
 import com.saik.expensemanager.data.model.isBalanceCorrection
 import com.saik.expensemanager.data.model.matchesCategoryFilter
 import com.saik.expensemanager.ui.components.*
+import com.saik.expensemanager.ui.theme.LocalAppColors
 import com.saik.expensemanager.ui.viewmodel.MainViewModel
 import com.saik.expensemanager.util.CurrencyUtils
 import com.saik.expensemanager.util.FuzzySearch
@@ -46,19 +47,22 @@ fun StatsScreen(
     viewModel: MainViewModel,
     onEditTransaction: (Transaction) -> Unit = {}
 ) {
+    val appColors = LocalAppColors.current
     val budgetBooks by viewModel.activeBudgetBooks.collectAsStateWithLifecycle()
     val activeBook by viewModel.activeBudgetBook.collectAsStateWithLifecycle()
     val selectedCal by viewModel.statsCalendar.collectAsStateWithLifecycle()
+    val statsCustomRange by viewModel.statsCustomRange.collectAsStateWithLifecycle()
     val allTransactions by viewModel.allTransactions.collectAsStateWithLifecycle()
     val categories by viewModel.allCategories.collectAsStateWithLifecycle()
     val accounts by viewModel.allAccounts.collectAsStateWithLifecycle()
     val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
 
-    val filterDateRange by viewModel.statsFilterDateRange.collectAsStateWithLifecycle()
     val filterAccountIds by viewModel.statsFilterAccountIds.collectAsStateWithLifecycle()
     val filterCategoryNames by viewModel.statsFilterCategoryNames.collectAsStateWithLifecycle()
     val filterTransactionTypes by viewModel.statsFilterTransactionTypes.collectAsStateWithLifecycle()
+
     var showFilterSheet by rememberSaveable { mutableStateOf(false) }
+    var showPeriodPicker by rememberSaveable { mutableStateOf(false) }
 
     val statsPeriodMode by viewModel.statsViewMode.collectAsStateWithLifecycle()
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
@@ -113,31 +117,17 @@ fun StatsScreen(
         }
     }
 
-    val topPeriodText = remember(statsPeriodMode, selectedCal, filterDateRange) {
-        if (filterDateRange != null) {
-            val sdf = SimpleDateFormat("d MMM yy", Locale.US)
-            return@remember "${sdf.format(Date(filterDateRange!!.first))} – ${sdf.format(Date(filterDateRange!!.second))}"
-        }
-        val firstDay = selectedCal.firstDayOfWeek
-        when (statsPeriodMode) {
-            0 -> {
-                val start = (selectedCal.clone() as Calendar).apply { set(Calendar.DAY_OF_WEEK, firstDay) }
-                val end = (start.clone() as Calendar).apply { add(Calendar.DATE, 6) }
-                val sameMonth = start.get(Calendar.MONTH) == end.get(Calendar.MONTH) &&
-                    start.get(Calendar.YEAR) == end.get(Calendar.YEAR)
-                if (sameMonth) {
-                    val monthYear = SimpleDateFormat("MMM yyyy", Locale.US).format(end.time)
-                    "${start.get(Calendar.DAY_OF_MONTH)} – ${end.get(Calendar.DAY_OF_MONTH)} $monthYear"
-                } else {
-                    val sdf = SimpleDateFormat("d MMM", Locale.US)
-                    val endYear = SimpleDateFormat("yyyy", Locale.US).format(end.time)
-                    "${sdf.format(start.time)} – ${sdf.format(end.time)} $endYear"
-                }
+    val topPeriodText = remember(statsPeriodMode, selectedCal, statsCustomRange) {
+        if (statsCustomRange != null) {
+            formatRangeTitle(statsCustomRange!!.first, statsCustomRange!!.second)
+        } else {
+            when (statsPeriodMode) {
+                0 -> formatWeekTitle(selectedCal)
+                1 -> SimpleDateFormat("MMMM yyyy", Locale.US).format(selectedCal.time)
+                2 -> SimpleDateFormat("yyyy", Locale.US).format(selectedCal.time)
+                3 -> "All time"
+                else -> ""
             }
-            1 -> SimpleDateFormat("MMMM yyyy", Locale.US).format(selectedCal.time)
-            2 -> SimpleDateFormat("yyyy", Locale.US).format(selectedCal.time)
-            3 -> "All Time"
-            else -> ""
         }
     }
 
@@ -146,9 +136,9 @@ fun StatsScreen(
         statsPeriodMode,
         selectedCal,
         activeBook,
-        filterDateRange,
         filterAccountIds,
-        filterCategoryNames
+        filterCategoryNames,
+        statsCustomRange
     ) {
         val bookId = activeBook?.id ?: return@remember emptyList()
         val filteredByBook = allTransactions.filter { tx ->
@@ -156,14 +146,16 @@ fun StatsScreen(
         }
         val filteredByFilters = filteredByBook.filter { tx ->
             val matchesAccount = filterAccountIds.isEmpty() ||
-                filterAccountIds.contains(tx.linkedAccountId) ||
-                (tx.toAccountId != null && filterAccountIds.contains(tx.toAccountId))
+                    filterAccountIds.contains(tx.linkedAccountId) ||
+                    (tx.toAccountId != null && filterAccountIds.contains(tx.toAccountId))
             val matchesCategory = tx.matchesCategoryFilter(filterCategoryNames)
             matchesAccount && matchesCategory
         }
 
-        if (filterDateRange != null) {
-            return@remember filteredByFilters.filter { it.dateTime in filterDateRange!!.first..filterDateRange!!.second }
+        if (statsCustomRange != null) {
+            return@remember filteredByFilters.filter {
+                it.dateTime in statsCustomRange!!.first..statsCustomRange!!.second
+            }
         }
 
         val targetYear = selectedCal.get(Calendar.YEAR)
@@ -256,53 +248,59 @@ fun StatsScreen(
         }.sortedByDescending { it.amount }
     }
 
-    val activeFilterCount = remember(
-        filterDateRange,
-        filterAccountIds,
-        filterCategoryNames,
-        filterTransactionTypes
-    ) {
-        (if (filterDateRange != null) 1 else 0) +
-                (if (filterTransactionTypes.isNotEmpty()) 1 else 0) +
+    // Strip always matches what is listed; transfers excluded
+    val stripSpent = remember(typedTransactions) {
+        typedTransactions.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
+    }
+    val stripIncome = remember(typedTransactions) {
+        typedTransactions.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+    }
+    val stripNet = stripIncome - stripSpent
+
+    val activeFilterCount = remember(filterAccountIds, filterCategoryNames, filterTransactionTypes) {
+        (if (filterTransactionTypes.isNotEmpty()) 1 else 0) +
                 (if (filterCategoryNames.isNotEmpty()) 1 else 0) +
                 (if (filterAccountIds.isNotEmpty()) 1 else 0)
     }
     val filterActive = activeFilterCount > 0
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
     ) {
-        // Fixed header
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .statusBarsPadding()
-                .padding(bottom = Dimens.SpacingSmall),
-            verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
-        ) {
-            if (selectedDetailCategoryName != null) {
-                StandardTopAppBar(
-                    title = selectedDetailCategoryName!!,
-                    navigationIcon = {
-                        IconButton(onClick = { selectedDetailCategoryName = null }) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-                                contentDescription = "Back"
-                            )
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Fixed header
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .statusBarsPadding()
+                    .padding(bottom = Dimens.SpacingSmall),
+                verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
+            ) {
+                if (selectedDetailCategoryName != null) {
+                    StandardTopAppBar(
+                        title = selectedDetailCategoryName!!,
+                        navigationIcon = {
+                            IconButton(onClick = { selectedDetailCategoryName = null }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                    contentDescription = "Back"
+                                )
+                            }
                         }
-                    }
-                )
-            } else {
-                PeriodStepper(
-                    periodLabel = topPeriodText,
-                    onPrevClick = { viewModel.selectStatsOffset(statsPeriodMode, -1) },
-                    onNextClick = { viewModel.selectStatsOffset(statsPeriodMode, 1) },
-                    showArrows = filterDateRange == null && statsPeriodMode != 3,
-                    trailingContent = if (filterDateRange == null) {
-                        {
+                    )
+                } else {
+                    PeriodHeader(
+                        title = topPeriodText,
+                        onPrev = { viewModel.stepStats(-1) },
+                        onNext = { viewModel.stepStats(1) },
+                        canGoPrev = statsPeriodMode != 3 && statsCustomRange == null,
+                        canGoNext = statsPeriodMode != 3 && statsCustomRange == null && viewModel.canStepStatsForward(),
+                        onTitleClick = { if (statsPeriodMode != 3) showPeriodPicker = true },
+                        showStepper = statsPeriodMode != 3,
+                        trailing = {
                             PeriodModeDropdown(
                                 modes = periodModes,
                                 selectedMode = selectedModeLabel,
@@ -311,132 +309,197 @@ fun StatsScreen(
                                 }
                             )
                         }
-                    } else null
-                )
+                    )
 
-                BudgetBookChipRow(
-                    budgetBooks = budgetBooks,
-                    activeBookId = activeBook?.id,
-                    onBookSelected = { viewModel.selectBudgetBook(it) }
-                )
+                    BudgetBookChipRow(
+                        budgetBooks = budgetBooks,
+                        activeBookId = activeBook?.id,
+                        onBookSelected = { viewModel.selectBudgetBook(it) }
+                    )
 
-                SearchAndFilterBar(
-                    query = statsSearchQuery,
-                    onQueryChange = {
-                        statsSearchQuery = it
-                        if (it.isEmpty()) focusManager.clearFocus()
-                    },
-                    placeholder = "Search category or note",
-                    isFilterActive = filterActive,
-                    filterCount = activeFilterCount,
-                    onFilterClick = { showFilterSheet = true },
-                    onClearClick = {
-                        statsSearchQuery = ""
-                        focusManager.clearFocus()
+                    SearchAndFilterBar(
+                        query = statsSearchQuery,
+                        onQueryChange = {
+                            statsSearchQuery = it
+                            if (it.isEmpty()) focusManager.clearFocus()
+                        },
+                        placeholder = "Search category or note",
+                        isFilterActive = filterActive,
+                        filterCount = activeFilterCount,
+                        onFilterClick = { showFilterSheet = true },
+                        onClearClick = {
+                            statsSearchQuery = ""
+                            focusManager.clearFocus()
+                        }
+                    )
+
+                    if (filterActive) {
+                        ActiveFilterChipsRow(
+                            filterDateRange = null,
+                            filterAccountIds = filterAccountIds,
+                            filterCategoryNames = filterCategoryNames,
+                            filterTransactionTypes = filterTransactionTypes,
+                            accounts = accounts,
+                            onClearFilters = { viewModel.clearStatsFilters() },
+                            onRemoveDate = {},
+                            onRemoveAccount = { id -> viewModel.setStatsFilterAccounts(filterAccountIds - id) },
+                            onRemoveCategory = { name -> viewModel.setStatsFilterCategories(filterCategoryNames - name) },
+                            onRemoveTransactionType = { type -> viewModel.setStatsFilterTransactionTypes(filterTransactionTypes - type) }
+                        )
                     }
-                )
 
-                if (filterActive) {
-                    ActiveFilterChipsRow(
-                        filterDateRange = filterDateRange,
-                        filterAccountIds = filterAccountIds,
-                        filterCategoryNames = filterCategoryNames,
-                        filterTransactionTypes = filterTransactionTypes,
-                        accounts = accounts,
-                        onClearFilters = { viewModel.clearStatsFilters() },
-                        onRemoveDate = { viewModel.setStatsFilterDateRange(null) },
-                        onRemoveAccount = { id -> viewModel.setStatsFilterAccounts(filterAccountIds - id) },
-                        onRemoveCategory = { name -> viewModel.setStatsFilterCategories(filterCategoryNames - name) },
-                        onRemoveTransactionType = { type -> viewModel.setStatsFilterTransactionTypes(filterTransactionTypes - type) }
+                    Text(
+                        text = typeNoteText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = appColors.secondaryText,
+                        modifier = Modifier.padding(horizontal = Dimens.SpacingLarge)
                     )
                 }
+            }
 
-                Text(
-                    text = typeNoteText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = Dimens.SpacingLarge)
-                )
+            // Scrollable content
+            var horizontalDragAmount by remember { mutableFloatStateOf(0f) }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .pointerInput(statsPeriodMode, selectedCal, statsCustomRange) {
+                        if (statsPeriodMode == 3 || statsCustomRange != null) return@pointerInput
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                if (horizontalDragAmount > 80) {
+                                    viewModel.stepStats(-1)
+                                } else if (horizontalDragAmount < -80) {
+                                    viewModel.stepStats(1)
+                                }
+                                horizontalDragAmount = 0f
+                            },
+                            onHorizontalDrag = { _, dragAmount ->
+                                horizontalDragAmount += dragAmount
+                            }
+                        )
+                    }
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = Dimens.SpacingLarge),
+                verticalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)
+            ) {
+                if (selectedDetailCategoryName != null) {
+                    CategoryDetailView(
+                        mainCatName = selectedDetailCategoryName!!,
+                        typedTransactions = typedTransactions,
+                        categories = categories,
+                        accounts = accounts,
+                        centerLabel = totalCenterLabel,
+                        currencySim = currencySim,
+                        isPositiveTone = effectiveTypes == setOf("INCOME"),
+                        onTransactionClick = onEditTransaction
+                    )
+                } else if (categoryBreakdowns.isEmpty()) {
+                    StatsEmptyState(emptyTypeLabel)
+                } else {
+                    // Donut card: donut first, compact strip inside the card
+                    SecondaryCard {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                InteractiveDonutChart(
+                                    breakdowns = categoryBreakdowns,
+                                    totalSum = totalSum,
+                                    currencySim = currencySim,
+                                    centerLabel = totalCenterLabel
+                                )
+                            }
+
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
+                            )
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                StatsStripItem(
+                                    label = "Spent",
+                                    amount = stripSpent,
+                                    color = appColors.dues,
+                                    currencySim = currencySim
+                                )
+                                StatsStripItem(
+                                    label = "Income",
+                                    amount = stripIncome,
+                                    color = appColors.positive,
+                                    currencySim = currencySim
+                                )
+                                StatsStripItem(
+                                    label = "Net",
+                                    amount = stripNet,
+                                    color = if (stripNet >= 0) appColors.positive else appColors.dues,
+                                    currencySim = currencySim,
+                                    signed = true
+                                )
+                            }
+                        }
+                    }
+
+                    // Category breakdown card
+                    SecondaryCard {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            categoryBreakdowns.forEach { cb ->
+                                CategoryBreakdownListItem(
+                                    item = cb,
+                                    currencySim = currencySim,
+                                    onClick = { selectedDetailCategoryName = cb.categoryName }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                BottomFloatingNavSpacer()
             }
         }
 
-        // Scrollable content (draws behind floating pill nav)
-        var horizontalDragAmount by remember { mutableFloatStateOf(0f) }
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .pointerInput(statsPeriodMode, selectedCal) {
-                    if (statsPeriodMode == 3 || filterDateRange != null) return@pointerInput
-                    detectHorizontalDragGestures(
-                        onDragEnd = {
-                            if (horizontalDragAmount > 80) {
-                                viewModel.selectStatsOffset(statsPeriodMode, -1)
-                            } else if (horizontalDragAmount < -80) {
-                                viewModel.selectStatsOffset(statsPeriodMode, 1)
-                            }
-                            horizontalDragAmount = 0f
-                        },
-                        onHorizontalDrag = { _, dragAmount ->
-                            horizontalDragAmount += dragAmount
-                        }
-                    )
-                }
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = Dimens.SpacingLarge),
-            verticalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)
-        ) {
-            if (selectedDetailCategoryName != null) {
-                CategoryDetailView(
-                    mainCatName = selectedDetailCategoryName!!,
-                    typedTransactions = typedTransactions,
-                    categories = categories,
-                    accounts = accounts,
-                    centerLabel = totalCenterLabel,
-                    currencySim = currencySim,
-                    isPositiveTone = effectiveTypes == setOf("INCOME"),
-                    onTransactionClick = onEditTransaction
-                )
-            } else if (categoryBreakdowns.isEmpty()) {
-                StatsEmptyState(emptyTypeLabel)
-            } else {
-                // Donut card
-                SecondaryCard {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        InteractiveDonutChart(
-                            breakdowns = categoryBreakdowns,
-                            totalSum = totalSum,
-                            currencySim = currencySim,
-                            centerLabel = totalCenterLabel
-                        )
-                    }
-                }
-
-                // Category breakdown card
-                SecondaryCard {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        categoryBreakdowns.forEach { cb ->
-                            CategoryBreakdownListItem(
-                                item = cb,
-                                currencySim = currencySim,
-                                onClick = { selectedDetailCategoryName = cb.categoryName }
-                            )
-                        }
-                    }
-                }
+        // Today / Clear range pill bottom-left
+        val nowCal = remember { Calendar.getInstance() }
+        val isCurrentStatsPeriod = remember(statsPeriodMode, selectedCal, statsCustomRange) {
+            if (statsCustomRange != null || statsPeriodMode == 3) false
+            else when (statsPeriodMode) {
+                0 -> sameWeek(selectedCal, nowCal)
+                1 -> sameMonth(selectedCal, nowCal)
+                2 -> selectedCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR)
+                else -> true
             }
+        }
 
-            BottomFloatingNavSpacer()
+        if (statsPeriodMode != 3 && (statsCustomRange != null || !isCurrentStatsPeriod)) {
+            TodayFloatingButton(
+                label = if (statsCustomRange != null) "✕ Clear range" else "↩ Today",
+                onClick = {
+                    if (statsCustomRange != null) {
+                        viewModel.clearStatsCustomRange()
+                    } else {
+                        viewModel.goToTodayStats()
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = Dimens.SpacingLarge, bottom = Dimens.FloatingNavClearance)
+            )
         }
     }
 
@@ -445,6 +508,51 @@ fun StatsScreen(
             viewModel = viewModel,
             isStats = true,
             onDismiss = { showFilterSheet = false }
+        )
+    }
+
+    if (showPeriodPicker) {
+        PeriodPickerBottomSheet(
+            initialDateMs = selectedCal.timeInMillis,
+            allowCustomRange = statsPeriodMode != 3,
+            onDismiss = { showPeriodPicker = false },
+            onSelectDate = { ms ->
+                viewModel.setStatsDate(ms)
+                showPeriodPicker = false
+            },
+            onSelectCustomRange = { from, to ->
+                viewModel.setStatsCustomRange(from, to)
+                showPeriodPicker = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun StatsStripItem(
+    label: String,
+    amount: Double,
+    color: Color,
+    currencySim: String,
+    signed: Boolean = false
+) {
+    val appColors = LocalAppColors.current
+    Column {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = appColors.secondaryText
+        )
+        Text(
+            text = if (signed) {
+                CurrencyUtils.formatAmountWithSignSmart(amount, currencySim)
+            } else {
+                CurrencyUtils.formatAmountSmart(amount, currencySim)
+            },
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = color,
+            maxLines = 1
         )
     }
 }
@@ -460,6 +568,7 @@ fun CategoryDetailView(
     isPositiveTone: Boolean = false,
     onTransactionClick: (Transaction) -> Unit
 ) {
+    val appColors = LocalAppColors.current
     val categoryDetailedTransactions = remember(typedTransactions, categories, mainCatName) {
         val targetLower = mainCatName.lowercase(Locale.getDefault())
         typedTransactions.filter { tx ->
@@ -469,7 +578,7 @@ fun CategoryDetailView(
                 val match = categories.find { it.name.equals(tx.category, ignoreCase = true) }
                 if (match != null) {
                     match.name.equals(mainCatName, ignoreCase = true) ||
-                        (match.parentId != null && categories.find { it.id == match.parentId }?.name?.equals(mainCatName, ignoreCase = true) == true)
+                            (match.parentId != null && categories.find { it.id == match.parentId }?.name?.equals(mainCatName, ignoreCase = true) == true)
                 } else {
                     tx.category.equals(mainCatName, ignoreCase = true)
                 }
@@ -492,13 +601,13 @@ fun CategoryDetailView(
                 Text(
                     text = centerLabel,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = appColors.secondaryText
                 )
                 Text(
                     text = CurrencyUtils.formatAmountSmart(totalDetailedSum, currencySim),
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (isPositiveTone) Color(0xFF66BB6A) else MaterialTheme.colorScheme.error
+                    color = if (isPositiveTone) appColors.positive else appColors.dues
                 )
             }
         }
@@ -555,6 +664,7 @@ fun InteractiveDonutChart(
     currencySim: String,
     centerLabel: String
 ) {
+    val appColors = LocalAppColors.current
     val strokeWidth = 22.dp
     Box(
         modifier = Modifier.size(216.dp),
@@ -587,7 +697,7 @@ fun InteractiveDonutChart(
             Text(
                 text = centerLabel,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = appColors.secondaryText,
                 maxLines = 1
             )
             Spacer(modifier = Modifier.height(2.dp))
@@ -609,6 +719,7 @@ fun CategoryBreakdownListItem(
     currencySim: String,
     onClick: (() -> Unit)? = null
 ) {
+    val appColors = LocalAppColors.current
     val modifier = if (onClick != null) {
         Modifier
             .fillMaxWidth()
@@ -643,7 +754,7 @@ fun CategoryBreakdownListItem(
                 Text(
                     text = String.format(Locale.US, "%.1f%%", item.percentage * 100),
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = appColors.secondaryText
                 )
             }
             Text(
@@ -678,6 +789,7 @@ fun CategoryBreakdownListItem(
 
 @Composable
 fun StatsEmptyState(typeLabel: String) {
+    val appColors = LocalAppColors.current
     SecondaryCard {
         Box(
             modifier = Modifier
@@ -698,7 +810,7 @@ fun StatsEmptyState(typeLabel: String) {
                 Text(
                     text = "No $typeLabel records found",
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = appColors.secondaryText
                 )
             }
         }

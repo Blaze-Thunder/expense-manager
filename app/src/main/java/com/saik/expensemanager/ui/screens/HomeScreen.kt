@@ -50,7 +50,7 @@ fun HomeScreen(
 ) {
     val budgetBooks by viewModel.activeBudgetBooks.collectAsStateWithLifecycle()
     val activeBook by viewModel.activeBudgetBook.collectAsStateWithLifecycle()
-    val selectedCal by viewModel.transactionsCalendar.collectAsStateWithLifecycle()
+    val selectedCal by viewModel.homeCalendar.collectAsStateWithLifecycle()
     val transactions by viewModel.homeFilteredTransactions.collectAsStateWithLifecycle()
     val currentMonthSummary by viewModel.currentMonthSummary.collectAsStateWithLifecycle()
     val totalAmountOwed by viewModel.totalAmountOwed.collectAsStateWithLifecycle()
@@ -61,6 +61,7 @@ fun HomeScreen(
     val accountBalances by viewModel.accountBalances.collectAsStateWithLifecycle()
     val allTemplates by viewModel.allTemplates.collectAsStateWithLifecycle()
     val pendingCardAlerts by viewModel.pendingCardAlerts.collectAsStateWithLifecycle()
+    var showPeriodPicker by rememberSaveable { mutableStateOf(false) }
 
     var showTemplatesSheet by rememberSaveable { mutableStateOf(false) }
     var showSaveTemplateSheet by rememberSaveable { mutableStateOf(false) }
@@ -95,10 +96,17 @@ fun HomeScreen(
                     .padding(bottom = Dimens.SpacingSmall),
                 verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
             ) {
-                PeriodStepper(
-                    periodLabel = periodLabel,
-                    onPrevClick = { viewModel.selectTransactionsOffset(-1) },
-                    onNextClick = { viewModel.selectTransactionsOffset(1) }
+                PeriodHeader(
+                    title = periodLabel,
+                    onPrev = { viewModel.selectHomeOffset(-1) },
+                    onNext = { viewModel.selectHomeOffset(1) },
+                    canGoNext = remember(selectedCal) {
+                        val now = Calendar.getInstance()
+                        selectedCal.get(Calendar.YEAR) < now.get(Calendar.YEAR) ||
+                                (selectedCal.get(Calendar.YEAR) == now.get(Calendar.YEAR) &&
+                                        selectedCal.get(Calendar.MONTH) < now.get(Calendar.MONTH))
+                    },
+                    onTitleClick = { showPeriodPicker = true }
                 )
 
                 BudgetBookChipRow(
@@ -294,6 +302,20 @@ fun HomeScreen(
                     .padding(end = Dimens.SpacingLarge, bottom = Dimens.FloatingFabClearance)
             )
         }
+
+        val nowCal = Calendar.getInstance()
+        val isCurrentHomeMonth = selectedCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
+                selectedCal.get(Calendar.MONTH) == nowCal.get(Calendar.MONTH)
+        if (!isCurrentHomeMonth) {
+            TodayFloatingButton(
+                label = "↩ Today",
+                onClick = { viewModel.goToTodayHome() },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = Dimens.SpacingLarge, bottom = Dimens.FloatingFabClearance)
+            )
+        }
     }
 
     if (showTemplatesSheet) {
@@ -349,6 +371,17 @@ fun HomeScreen(
             categories = categories,
             budgetBooks = budgetBooks,
             currencySim = currencySim
+        )
+    }
+    if (showPeriodPicker) {
+        PeriodPickerBottomSheet(
+            initialDateMs = selectedCal.timeInMillis,
+            allowCustomRange = false,
+            onDismiss = { showPeriodPicker = false },
+            onSelectDate = { ms ->
+                viewModel.setHomeDate(ms)
+                showPeriodPicker = false
+            }
         )
     }
 }
@@ -1061,4 +1094,5 @@ fun CustomizeHomeAccountsDialog(
             }
         }
     )
+
 }

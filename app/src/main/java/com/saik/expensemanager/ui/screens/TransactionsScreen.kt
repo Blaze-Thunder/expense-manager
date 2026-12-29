@@ -1,7 +1,7 @@
 package com.saik.expensemanager.ui.screens
 
-import android.app.DatePickerDialog
 import androidx.compose.animation.*
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -12,37 +12,35 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
-import androidx.compose.material3.DatePickerDialog as ComposeDatePickerDialog
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.saik.expensemanager.data.model.Account
 import com.saik.expensemanager.data.model.Category
 import com.saik.expensemanager.data.model.Transaction
 import com.saik.expensemanager.data.model.isBalanceCorrection
 import com.saik.expensemanager.ui.components.*
+import com.saik.expensemanager.ui.theme.LocalAppColors
 import com.saik.expensemanager.ui.viewmodel.MainViewModel
 import com.saik.expensemanager.ui.viewmodel.ViewMode
 import com.saik.expensemanager.util.CurrencyUtils
@@ -63,6 +61,7 @@ fun TransactionsScreen(
     val budgetBooks by viewModel.activeBudgetBooks.collectAsStateWithLifecycle()
     val activeBook by viewModel.activeBudgetBook.collectAsStateWithLifecycle()
     val selectedCal by viewModel.transactionsCalendar.collectAsStateWithLifecycle()
+    val customRange by viewModel.transactionsCustomRange.collectAsStateWithLifecycle()
     val transactions by viewModel.filteredTransactions.collectAsStateWithLifecycle()
     val allTransactions by viewModel.allTransactions.collectAsStateWithLifecycle()
     val accounts by viewModel.allAccounts.collectAsStateWithLifecycle()
@@ -70,18 +69,20 @@ fun TransactionsScreen(
     val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
     val allTemplates by viewModel.allTemplates.collectAsStateWithLifecycle()
 
-    val filterDateRange by viewModel.filterDateRange.collectAsStateWithLifecycle()
     val filterAccountIds by viewModel.filterAccountIds.collectAsStateWithLifecycle()
     val filterCategoryNames by viewModel.filterCategoryNames.collectAsStateWithLifecycle()
     val filterTransactionTypes by viewModel.filterTransactionTypes.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
 
     val currentViewMode by viewModel.viewMode.collectAsStateWithLifecycle()
-    
+
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+
     var showFilterSheet by rememberSaveable { mutableStateOf(false) }
+    var showPeriodPicker by rememberSaveable { mutableStateOf(false) }
     var selectedDayForSheet by remember { mutableStateOf<Calendar?>(null) }
+    var dailyScrollRequest by remember { mutableStateOf<Long?>(null) }
     val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(focusSearch) {
@@ -91,8 +92,6 @@ fun TransactionsScreen(
             onSearchFocusHandled()
         }
     }
-
-    var scrollToDateMs by remember { mutableStateOf<Long?>(null) }
 
     var showTemplatesSheet by remember { mutableStateOf(false) }
     var showSaveTemplateSheet by remember { mutableStateOf(false) }
@@ -110,17 +109,16 @@ fun TransactionsScreen(
     }
 
     val activeFilterCount = remember(
-        filterDateRange,
         filterAccountIds,
         filterCategoryNames,
         filterTransactionTypes
     ) {
-        (if (filterDateRange != null) 1 else 0) +
-                (if (filterTransactionTypes.isNotEmpty()) 1 else 0) +
+        (if (filterTransactionTypes.isNotEmpty()) 1 else 0) +
                 (if (filterCategoryNames.isNotEmpty()) 1 else 0) +
                 (if (filterAccountIds.isNotEmpty()) 1 else 0)
     }
     val filterActive = activeFilterCount > 0
+
     val periodModes = remember {
         ViewMode.entries
             .filter { it != ViewMode.CYCLE }
@@ -128,22 +126,16 @@ fun TransactionsScreen(
     }
     val selectedModeLabel = currentViewMode.name.lowercase().replaceFirstChar { c -> c.uppercase() }
 
-    val periodLabel = remember(currentViewMode, selectedCal, filterDateRange) {
-        if (filterDateRange != null) {
-            val sdf = SimpleDateFormat("d MMM yyyy", Locale.US)
-            "${sdf.format(Date(filterDateRange!!.first))} – ${sdf.format(Date(filterDateRange!!.second))}"
+    val periodLabel = remember(currentViewMode, selectedCal, customRange) {
+        if (customRange != null) {
+            formatRangeTitle(customRange!!.first, customRange!!.second)
         } else {
-            val firstDay = selectedCal.firstDayOfWeek
-            val weekSdf = SimpleDateFormat("d MMM", Locale.US)
             when (currentViewMode) {
-                ViewMode.DAILY, ViewMode.CALENDAR -> SimpleDateFormat("MMMM yyyy", Locale.US).format(selectedCal.time)
-                ViewMode.MONTHLY, ViewMode.YEARLY -> SimpleDateFormat("yyyy", Locale.US).format(selectedCal.time)
-                ViewMode.WEEKLY -> {
-                    val start = (selectedCal.clone() as Calendar).apply { set(Calendar.DAY_OF_WEEK, firstDay) }
-                    val end = (start.clone() as Calendar).apply { add(Calendar.DATE, 6) }
-                    val endYear = SimpleDateFormat("yyyy", Locale.US).format(end.time)
-                    "${weekSdf.format(start.time)} – ${weekSdf.format(end.time)} $endYear"
-                }
+                ViewMode.DAILY, ViewMode.CALENDAR ->
+                    SimpleDateFormat("MMMM yyyy", Locale.US).format(selectedCal.time)
+                ViewMode.WEEKLY -> formatWeekTitle(selectedCal)
+                ViewMode.MONTHLY, ViewMode.YEARLY ->
+                    SimpleDateFormat("yyyy", Locale.US).format(selectedCal.time)
                 else -> ""
             }
         }
@@ -159,7 +151,7 @@ fun TransactionsScreen(
 
     Box(modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Fixed header: period stepper + dropdown, budget chips, search/filter, active chips, summary strip
+            // Fixed header
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -168,20 +160,20 @@ fun TransactionsScreen(
                     .padding(bottom = Dimens.SpacingSmall),
                 verticalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
             ) {
-                PeriodStepper(
-                    periodLabel = periodLabel,
-                    onPrevClick = { viewModel.selectTransactionsOffsetByPeriod(currentViewMode.name, -1) },
-                    onNextClick = { viewModel.selectTransactionsOffsetByPeriod(currentViewMode.name, 1) },
-                    showArrows = filterDateRange == null,
-                    trailingContent = if (filterDateRange == null) {
-                        {
-                            PeriodModeDropdown(
-                                modes = periodModes,
-                                selectedMode = selectedModeLabel,
-                                onModeSelected = { viewModel.setViewMode(ViewMode.valueOf(it.uppercase())) }
-                            )
-                        }
-                    } else null
+                PeriodHeader(
+                    title = periodLabel,
+                    onPrev = { viewModel.stepTransactions(-1) },
+                    onNext = { viewModel.stepTransactions(1) },
+                    canGoPrev = customRange == null,
+                    canGoNext = customRange == null && viewModel.canStepTransactionsForward(),
+                    onTitleClick = { showPeriodPicker = true },
+                    trailing = {
+                        PeriodModeDropdown(
+                            modes = periodModes,
+                            selectedMode = selectedModeLabel,
+                            onModeSelected = { viewModel.setViewMode(ViewMode.valueOf(it.uppercase())) }
+                        )
+                    }
                 )
 
                 BudgetBookChipRow(
@@ -209,20 +201,19 @@ fun TransactionsScreen(
 
                 if (filterActive) {
                     ActiveFilterChipsRow(
-                        filterDateRange = filterDateRange,
+                        filterDateRange = null,
                         filterAccountIds = filterAccountIds,
                         filterCategoryNames = filterCategoryNames,
                         filterTransactionTypes = filterTransactionTypes,
                         accounts = accounts,
                         onClearFilters = { viewModel.clearFilters() },
-                        onRemoveDate = { viewModel.setFilterDateRange(null) },
+                        onRemoveDate = {},
                         onRemoveAccount = { id -> viewModel.setFilterAccounts(filterAccountIds - id) },
                         onRemoveCategory = { name -> viewModel.setFilterCategories(filterCategoryNames - name) },
                         onRemoveTransactionType = { type -> viewModel.setFilterTransactionTypes(filterTransactionTypes - type) }
                     )
                 }
 
-                // Spent / Income / Net summary strip (transfers & balance corrections excluded)
                 TxnsSummaryStrip(
                     spent = totalSpent,
                     income = totalIncome,
@@ -237,14 +228,16 @@ fun TransactionsScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .pointerInput(currentViewMode, selectedCal, searchQuery) {
-                        if (searchQuery.isNotEmpty()) return@pointerInput
+                    .pointerInput(currentViewMode, selectedCal, searchQuery, customRange) {
+                        if (searchQuery.isNotEmpty() || customRange != null || currentViewMode == ViewMode.MONTHLY || currentViewMode == ViewMode.YEARLY) {
+                            return@pointerInput
+                        }
                         detectHorizontalDragGestures(
                             onDragEnd = {
                                 if (horizontalDragAmount > 100) {
-                                    viewModel.selectTransactionsOffsetByPeriod(currentViewMode.name, -1)
+                                    viewModel.stepTransactions(-1)
                                 } else if (horizontalDragAmount < -100) {
-                                    viewModel.selectTransactionsOffsetByPeriod(currentViewMode.name, 1)
+                                    viewModel.stepTransactions(1)
                                 }
                                 horizontalDragAmount = 0f
                             },
@@ -266,8 +259,11 @@ fun TransactionsScreen(
                     },
                     label = "transactions_period_transition"
                 ) { targetTime ->
-                    val currentTargetTime = targetTime
-                    if (currentTargetTime != Long.MIN_VALUE) {
+                    val animatedCal = remember(targetTime) {
+                        Calendar.getInstance().apply { timeInMillis = targetTime }
+                    }
+
+                    key(targetTime) {
                         if (searchQuery.isNotEmpty()) {
                             SearchResultsView(
                                 transactions = transactions,
@@ -284,15 +280,64 @@ fun TransactionsScreen(
                                     categories = categories,
                                     accounts = accounts,
                                     onEdit = onEditTransaction,
-                                    initialScrollDate = scrollToDateMs,
-                                    onScrolled = { scrollToDateMs = null }
+                                    initialScrollDate = dailyScrollRequest,
+                                    onScrolled = { dailyScrollRequest = null }
                                 )
-                                ViewMode.WEEKLY -> WeeklyView(transactions, selectedCal, currencySim, categories, accounts, onEdit = onEditTransaction, onPrev = { viewModel.selectOffsetByPeriod("WEEKLY", -1) }, onNext = { viewModel.selectOffsetByPeriod("WEEKLY", 1) })
-                                ViewMode.CALENDAR -> CalendarView(selectedCal, allTransactions.filter { it.linkedBudgetBookId == activeBook?.id || it.linkedBudgetBookId == -1L }, currencySim, onDateClick = { cal ->
-                                    selectedDayForSheet = cal
-                                })
-                                ViewMode.MONTHLY -> MonthlyRedesignView(allTransactions.filter { it.linkedBudgetBookId == activeBook?.id || it.linkedBudgetBookId == -1L }, currencySim, selectedCal)
-                                ViewMode.YEARLY -> YearlyRedesignView(allTransactions.filter { it.linkedBudgetBookId == activeBook?.id || it.linkedBudgetBookId == -1L }, currencySim, selectedCal)
+
+                                ViewMode.WEEKLY -> DailyListView(
+                                    transactions = transactions,
+                                    currencySim = currencySim,
+                                    categories = categories,
+                                    accounts = accounts,
+                                    onEdit = onEditTransaction
+                                )
+
+                                ViewMode.CALENDAR -> CalendarView(
+                                    selectedCal = animatedCal,
+                                    transactions = transactions,
+                                    currencySim = currencySim,
+                                    onDateClick = { cal -> selectedDayForSheet = cal }
+                                )
+
+                                ViewMode.MONTHLY -> MonthlyRedesignView(
+                                    transactions = transactions,
+                                    currencySim = currencySim,
+                                    selectedCal = animatedCal,
+                                    customRange = customRange,
+                                    onMonthClick = { monthCal ->
+                                        viewModel.clearTransactionsCustomRange()
+                                        viewModel.setTransactionsDate(monthCal.timeInMillis)
+                                        viewModel.setViewMode(ViewMode.DAILY)
+                                    }
+                                )
+
+                                ViewMode.YEARLY -> YearlyRedesignView(
+                                    transactions = transactions,
+                                    allTransactions = allTransactions,
+                                    activeBookId = activeBook?.id,
+                                    currencySim = currencySim,
+                                    selectedCal = animatedCal,
+                                    hasCustomRange = customRange != null,
+                                    onMonthClick = { monthCal ->
+                                        viewModel.clearTransactionsCustomRange()
+                                        viewModel.setTransactionsDate(monthCal.timeInMillis)
+                                        viewModel.setViewMode(ViewMode.DAILY)
+                                    },
+                                    onYearClick = { year ->
+                                        viewModel.clearTransactionsCustomRange()
+                                        val cal = Calendar.getInstance().apply {
+                                            set(Calendar.YEAR, year)
+                                            set(Calendar.MONTH, 0)
+                                            set(Calendar.DAY_OF_MONTH, 1)
+                                            set(Calendar.HOUR_OF_DAY, 0)
+                                            set(Calendar.MINUTE, 0)
+                                            set(Calendar.SECOND, 0)
+                                            set(Calendar.MILLISECOND, 0)
+                                        }
+                                        viewModel.setTransactionsDate(cal.timeInMillis)
+                                    }
+                                )
+
                                 ViewMode.CYCLE -> {}
                             }
                         }
@@ -301,6 +346,7 @@ fun TransactionsScreen(
             }
         }
 
+        // FABs bottom-right
         if (activeBook != null) {
             StaticTransactionFabs(
                 onNewTransaction = { onAddTransaction(null) },
@@ -311,17 +357,46 @@ fun TransactionsScreen(
                     .padding(end = Dimens.SpacingLarge, bottom = Dimens.FloatingFabClearance)
             )
         }
+
+        // Today / Clear range pill bottom-left
+        val nowCal = remember { Calendar.getInstance() }
+        val isCurrentPeriod = remember(currentViewMode, selectedCal, customRange) {
+            if (customRange != null) false
+            else when (currentViewMode) {
+                ViewMode.DAILY, ViewMode.CALENDAR -> sameMonth(selectedCal, nowCal)
+                ViewMode.WEEKLY -> sameWeek(selectedCal, nowCal)
+                ViewMode.MONTHLY, ViewMode.YEARLY -> selectedCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR)
+                else -> true
+            }
+        }
+
+        if (customRange != null || !isCurrentPeriod) {
+            TodayFloatingButton(
+                label = if (customRange != null) "✕ Clear range" else "↩ Today",
+                onClick = {
+                    if (customRange != null) {
+                        viewModel.clearTransactionsCustomRange()
+                    } else {
+                        viewModel.goToTodayTransactions()
+                    }
+                    dailyScrollRequest = null
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = Dimens.SpacingLarge, bottom = Dimens.FloatingFabClearance)
+            )
+        }
     }
 
     if (selectedDayForSheet != null) {
         val dateMs = selectedDayForSheet!!.timeInMillis
-        val dayTxs = allTransactions.filter { 
+        val dayTxs = transactions.filter {
             val itCal = Calendar.getInstance().apply { timeInMillis = it.dateTime }
-            (it.linkedBudgetBookId == activeBook?.id || it.linkedBudgetBookId == -1L) &&
             itCal.get(Calendar.YEAR) == selectedDayForSheet!!.get(Calendar.YEAR) &&
-            itCal.get(Calendar.DAY_OF_YEAR) == selectedDayForSheet!!.get(Calendar.DAY_OF_YEAR)
+                    itCal.get(Calendar.DAY_OF_YEAR) == selectedDayForSheet!!.get(Calendar.DAY_OF_YEAR)
         }
-        
+
         DayDetailBottomSheet(
             dateMs = dateMs,
             transactions = dayTxs,
@@ -338,6 +413,25 @@ fun TransactionsScreen(
             viewModel = viewModel,
             isStats = false,
             onDismiss = { showFilterSheet = false }
+        )
+    }
+
+    if (showPeriodPicker) {
+        PeriodPickerBottomSheet(
+            initialDateMs = selectedCal.timeInMillis,
+            allowCustomRange = true,
+            onDismiss = { showPeriodPicker = false },
+            onSelectDate = { ms ->
+                viewModel.setTransactionsDate(ms)
+                if (viewModel.viewMode.value == ViewMode.DAILY) {
+                    dailyScrollRequest = dayStartMs(ms)
+                }
+                showPeriodPicker = false
+            },
+            onSelectCustomRange = { from, to ->
+                viewModel.setTransactionsCustomRange(from, to)
+                showPeriodPicker = false
+            }
         )
     }
 
@@ -409,6 +503,7 @@ fun DayDetailBottomSheet(
     onDismiss: () -> Unit,
     onEditTransaction: (Transaction) -> Unit
 ) {
+    val appColors = LocalAppColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val dayName = SimpleDateFormat("EEEE", Locale.US).format(Date(dateMs))
     val fullDate = SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date(dateMs))
@@ -429,13 +524,15 @@ fun DayDetailBottomSheet(
                 .padding(horizontal = Dimens.SpacingLarge)
                 .padding(bottom = 32.dp)
         ) {
-            // Header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium)
+                ) {
                     Box(
                         modifier = Modifier
                             .size(48.dp)
@@ -443,36 +540,43 @@ fun DayDetailBottomSheet(
                             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(dayNum, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                        Text(
+                            dayNum,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                     Column {
                         Text(dayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(fullDate, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(fullDate, style = MaterialTheme.typography.bodySmall, color = appColors.secondaryText)
                     }
                 }
                 Text(
-                    CurrencyUtils.formatAmountWithSign(income - expense, "", if (income - expense >= 0) "INCOME" else "EXPENSE"),
+                    CurrencyUtils.formatAmountWithSign(
+                        income - expense,
+                        currencySim,
+                        if (income - expense >= 0) "INCOME" else "EXPENSE"
+                    ),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (income - expense >= 0) Color(0xFF2E7D32) else Color(0xFFC62828)
+                    color = if (income - expense >= 0) appColors.positive else appColors.dues
                 )
             }
 
             Spacer(modifier = Modifier.height(Dimens.SpacingLarge))
 
-            // Summary row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingSmall)
             ) {
-                SummaryStatCard("INCOME", income, Color(0xFF2E7D32).copy(alpha = 0.1f), Color(0xFF2E7D32), currencySim, Modifier.weight(1f))
-                SummaryStatCard("EXPENSE", expense, MaterialTheme.colorScheme.error.copy(alpha = 0.1f), MaterialTheme.colorScheme.error, currencySim, Modifier.weight(1f))
+                SummaryStatCard("INCOME", income, appColors.positive.copy(alpha = 0.1f), appColors.positive, currencySim, Modifier.weight(1f))
+                SummaryStatCard("EXPENSE", expense, appColors.dues.copy(alpha = 0.1f), appColors.dues, currencySim, Modifier.weight(1f))
                 SummaryStatCard("NET", income - expense, MaterialTheme.colorScheme.secondary.copy(alpha = 0.1f), MaterialTheme.colorScheme.secondary, currencySim, Modifier.weight(1f))
             }
 
             Spacer(modifier = Modifier.height(Dimens.SpacingLarge))
 
-            // Transactions list
             if (transactions.isEmpty()) {
                 Box(modifier = Modifier.fillMaxWidth().height(150.dp), contentAlignment = Alignment.Center) {
                     Text("No transactions on this day", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
@@ -505,7 +609,14 @@ fun DayDetailBottomSheet(
 }
 
 @Composable
-fun SummaryStatCard(label: String, amount: Double, bgColor: Color, contentColor: Color, currencySim: String, modifier: Modifier = Modifier) {
+fun SummaryStatCard(
+    label: String,
+    amount: Double,
+    bgColor: Color,
+    contentColor: Color,
+    currencySim: String,
+    modifier: Modifier = Modifier
+) {
     Surface(
         modifier = modifier.height(64.dp),
         shape = RoundedCornerShape(12.dp),
@@ -516,7 +627,7 @@ fun SummaryStatCard(label: String, amount: Double, bgColor: Color, contentColor:
             verticalArrangement = Arrangement.Center
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                val icon = when(label) {
+                val icon = when (label) {
                     "INCOME" -> Icons.Default.TrendingUp
                     "EXPENSE" -> Icons.Default.TrendingDown
                     else -> Icons.Default.HorizontalRule
@@ -613,6 +724,7 @@ private fun TxnsSummaryStrip(
     currencySim: String,
     modifier: Modifier = Modifier
 ) {
+    val appColors = LocalAppColors.current
     SecondaryCard(modifier = modifier) {
         Row(
             modifier = Modifier
@@ -622,48 +734,36 @@ private fun TxnsSummaryStrip(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Spent",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("Spent", style = MaterialTheme.typography.labelSmall, color = appColors.secondaryText)
                 Text(
                     text = CurrencyUtils.formatAmountSmart(spent, currencySim),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.error,
+                    color = appColors.dues,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Income",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("Income", style = MaterialTheme.typography.labelSmall, color = appColors.secondaryText)
                 Text(
                     text = CurrencyUtils.formatAmountSmart(income, currencySim),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFF66BB6A),
+                    color = appColors.positive,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Net",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("Net", style = MaterialTheme.typography.labelSmall, color = appColors.secondaryText)
                 Text(
                     text = CurrencyUtils.formatAmountWithSignSmart(net, currencySim),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = when {
-                        net > 0 -> Color(0xFF66BB6A)
-                        net < 0 -> MaterialTheme.colorScheme.onSurface
+                        net > 0 -> appColors.positive
+                        net < 0 -> appColors.dues
                         else -> MaterialTheme.colorScheme.onSurface
                     },
                     maxLines = 1,
@@ -684,7 +784,8 @@ fun DailyListView(
     initialScrollDate: Long? = null,
     onScrolled: (() -> Unit)? = null
 ) {
-    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val appColors = LocalAppColors.current
+    val listState = rememberLazyListState()
 
     val grouped = remember(transactions) {
         transactions.groupBy {
@@ -702,10 +803,32 @@ fun DailyListView(
         }.toList().sortedByDescending { it.first }
     }
 
-    LaunchedEffect(initialScrollDate, grouped) {
-        if (initialScrollDate != null && grouped.any { it.first == initialScrollDate }) {
-            val index = grouped.indexOfFirst { it.first == initialScrollDate }
-            if (index >= 0) listState.animateScrollToItem(index)
+    val requestedDay = remember(initialScrollDate) {
+        initialScrollDate?.let { dayStartMs(it) }
+    }
+    val scrollTarget = remember(requestedDay, grouped) {
+        if (requestedDay == null || grouped.isEmpty()) {
+            null
+        } else if (grouped.any { it.first == requestedDay }) {
+            requestedDay
+        } else {
+            val earlier = grouped.map { it.first }.filter { it < requestedDay }.maxOrNull()
+            val later = grouped.map { it.first }.filter { it > requestedDay }.minOrNull()
+            earlier ?: later
+        }
+    }
+    val highlightKey = remember(scrollTarget, requestedDay) {
+        scrollTarget
+    }
+
+    LaunchedEffect(scrollTarget, grouped) {
+        if (scrollTarget != null) {
+            val index = grouped.indexOfFirst { it.first == scrollTarget }
+            if (index >= 0) {
+                listState.animateScrollToItem(index)
+            }
+            onScrolled?.invoke()
+        } else if (initialScrollDate != null) {
             onScrolled?.invoke()
         }
     }
@@ -746,8 +869,30 @@ fun DailyListView(
             val dateLabel = remember(dateMs) {
                 SimpleDateFormat("EEE, d MMM", Locale.US).format(Date(dateMs))
             }
+            val isHighlighted = highlightKey != null && dateMs == highlightKey
 
-            SecondaryCard {
+            val containerColor by animateColorAsState(
+                targetValue = if (isHighlighted) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.14f)
+                else MaterialTheme.colorScheme.surface,
+                animationSpec = tween(300),
+                label = "daily_card_bg"
+            )
+            val borderColor by animateColorAsState(
+                targetValue = if (isHighlighted) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                animationSpec = tween(300),
+                label = "daily_card_border"
+            )
+            val borderWidth by animateDpAsState(
+                targetValue = if (isHighlighted) 1.5.dp else 0.5.dp,
+                animationSpec = tween(300),
+                label = "daily_card_border_width"
+            )
+
+            SecondaryCard(
+                colors = CardDefaults.cardColors(containerColor = containerColor),
+                border = BorderStroke(borderWidth, borderColor)
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -764,15 +909,15 @@ fun DailyListView(
                             text = dateLabel,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
+                            color = if (isHighlighted) MaterialTheme.colorScheme.primary else appColors.secondaryText
                         )
                         Text(
                             text = CurrencyUtils.formatAmountWithSignSmart(dayTotal, currencySim),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = when {
-                                dayTotal > 0 -> Color(0xFF66BB6A)
-                                dayTotal < 0 -> MaterialTheme.colorScheme.error
+                                dayTotal > 0 -> appColors.positive
+                                dayTotal < 0 -> appColors.dues
                                 else -> MaterialTheme.colorScheme.onSurface
                             }
                         )
@@ -801,89 +946,6 @@ fun DailyListView(
     }
 }
 
-
-
-@Composable
-fun WeeklyView(
-    transactions: List<Transaction>,
-    selectedCal: Calendar,
-    currencySim: String,
-    categories: List<Category>,
-    accounts: List<Account>,
-    onEdit: (Transaction) -> Unit,
-    onPrev: () -> Unit,
-    onNext: () -> Unit
-) {
-    Column {
-        DailyListView(transactions, currencySim, categories, accounts, onEdit)
-    }
-}
-
-@Composable
-fun CalendarDayCell(
-    day: Int,
-    isCurrentMonth: Boolean,
-    isSelected: Boolean,
-    isToday: Boolean,
-    income: Double,
-    expense: Double,
-    isFuture: Boolean,
-    currencySim: String,
-    onClick: () -> Unit
-) {
-    val netAmount = income - expense
-    val amountColor = when {
-        netAmount > 0 -> if (isFuture) Color(0xFF2E7D32).copy(alpha = 0.6f) else Color(0xFF2E7D32)
-        netAmount < 0 -> if (isFuture) Color(0xFFC62828).copy(alpha = 0.6f) else Color(0xFFC62828)
-        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-    }
-
-    Box(
-        modifier = Modifier
-            .aspectRatio(1f)
-            .background(
-                if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                else MaterialTheme.colorScheme.surface
-            )
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-            .clickable { onClick() }
-            .padding(4.dp)
-    ) {
-        // Day number
-        Text(
-            text = day.toString(),
-            style = MaterialTheme.typography.labelLarge,
-            color = if (isToday) MaterialTheme.colorScheme.primary 
-                    else if (isCurrentMonth) MaterialTheme.colorScheme.onSurface 
-                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
-            fontWeight = if (isToday || isSelected) FontWeight.ExtraBold else FontWeight.Normal,
-            modifier = Modifier.align(Alignment.TopStart)
-        )
-
-        // Amount
-        if (income != 0.0 || expense != 0.0) {
-            Text(
-                text = CurrencyUtils.formatAmountWithSign(netAmount, "").replace(".00", ""),
-                style = if (kotlin.math.abs(netAmount) > 9999) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Bold,
-                color = amountColor,
-                maxLines = 1,
-                modifier = Modifier.align(Alignment.BottomEnd)
-            )
-        }
-        
-        if (isToday) {
-            Box(
-                modifier = Modifier
-                    .size(4.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primary)
-                    .align(Alignment.BottomStart)
-            )
-        }
-    }
-}
-
 @Composable
 fun CalendarView(
     selectedCal: Calendar,
@@ -891,337 +953,532 @@ fun CalendarView(
     currencySim: String,
     onDateClick: (Calendar) -> Unit
 ) {
-    val monthCal = (selectedCal.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1) }
-    val firstDayOfMonthWeek = monthCal.get(Calendar.DAY_OF_WEEK)
-    val firstDayOfWeekSetting = monthCal.firstDayOfWeek
-    
-    // Calculate the start date of the 42-cell grid
-    val gridStartCal = (monthCal.clone() as Calendar).apply { 
-        val offset = (firstDayOfMonthWeek - firstDayOfWeekSetting + 7) % 7
-        add(Calendar.DAY_OF_MONTH, -offset)
-    }
-
-    val txByDayKey = transactions.groupBy { 
-        val c = Calendar.getInstance().apply { timeInMillis = it.dateTime }
-        "${c.get(Calendar.YEAR)}-${c.get(Calendar.MONTH)}-${c.get(Calendar.DAY_OF_MONTH)}"
-    }
-
+    val appColors = LocalAppColors.current
+    val year = selectedCal.get(Calendar.YEAR)
+    val month = selectedCal.get(Calendar.MONTH)
     val today = Calendar.getInstance()
-    val currentMonth = selectedCal.get(Calendar.MONTH)
-    val currentYear = selectedCal.get(Calendar.YEAR)
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Day headers
+    val monthTxs = remember(transactions, year, month) {
+        transactions.filter {
+            val c = Calendar.getInstance().apply { timeInMillis = it.dateTime }
+            c.get(Calendar.YEAR) == year && c.get(Calendar.MONTH) == month
+        }
+    }
+    val txByDay = remember(monthTxs, year, month) {
+        monthTxs.groupBy {
+            val c = Calendar.getInstance().apply { timeInMillis = it.dateTime }
+            c.get(Calendar.DAY_OF_MONTH)
+        }
+    }
+
+    val firstCal = remember(year, month) {
+        Calendar.getInstance().apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, month)
+            set(Calendar.DAY_OF_MONTH, 1)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+    }
+    val daysInMonth = firstCal.getActualMaximum(Calendar.DAY_OF_MONTH)
+    val blankCount = (firstCal.get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY + 7) % 7
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = Dimens.SpacingLarge)
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = Dimens.SpacingSmall)
-                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+                .padding(vertical = 6.dp)
         ) {
-            val days = listOf("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
-            days.forEach { dayName ->
+            listOf("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT").forEach { day ->
                 Text(
-                    text = dayName,
+                    text = day,
                     modifier = Modifier.weight(1f),
                     textAlign = TextAlign.Center,
                     style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
-        
-        androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
-            columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(7),
-            modifier = Modifier.fillMaxWidth().weight(1f)
-        ) {
-            items(42) { i ->
-                val cellCal = (gridStartCal.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, i) }
-                val d = cellCal.get(Calendar.DAY_OF_MONTH)
-                val m = cellCal.get(Calendar.MONTH)
-                val y = cellCal.get(Calendar.YEAR)
-                
-                val key = "$y-$m-$d"
-                val dayTxs = txByDayKey[key] ?: emptyList()
-                val income = dayTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
-                val expense = dayTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
-                
-                val isCurrentMonth = m == currentMonth && y == currentYear
-                val isSelected = isCurrentMonth && selectedCal.get(Calendar.DAY_OF_MONTH) == d
-                val isToday = today.get(Calendar.YEAR) == y && 
-                              today.get(Calendar.MONTH) == m && 
-                              today.get(Calendar.DAY_OF_MONTH) == d
-                
-                val isFuture = cellCal.after(today)
 
-                CalendarDayCell(
-                    day = d,
-                    isCurrentMonth = isCurrentMonth,
-                    isSelected = isSelected,
-                    isToday = isToday,
-                    income = income,
-                    expense = expense,
-                    isFuture = isFuture,
-                    currencySim = currencySim,
-                    onClick = {
-                        onDateClick(cellCal)
+        val cells = remember(year, month, blankCount, daysInMonth) {
+            val list = mutableListOf<Int?>()
+            repeat(blankCount) { list.add(null) }
+            for (d in 1..daysInMonth) list.add(d)
+            list
+        }
+
+        cells.chunked(7).forEach { week ->
+            Row(modifier = Modifier.fillMaxWidth()) {
+                week.forEach { day ->
+                    if (day == null) {
+                        Spacer(modifier = Modifier.weight(1f).aspectRatio(1f))
+                    } else {
+                        val cellCal = Calendar.getInstance().apply {
+                            set(Calendar.YEAR, year)
+                            set(Calendar.MONTH, month)
+                            set(Calendar.DAY_OF_MONTH, day)
+                            set(Calendar.HOUR_OF_DAY, 0)
+                            set(Calendar.MINUTE, 0)
+                            set(Calendar.SECOND, 0)
+                            set(Calendar.MILLISECOND, 0)
+                        }
+                        val dayTxs = txByDay[day].orEmpty()
+                        val income = dayTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+                        val expense = dayTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
+                        val net = income - expense
+                        val isFuture = cellCal.after(today)
+                        val isToday = sameDay(cellCal.timeInMillis, today.timeInMillis)
+                        val isSelected = day == selectedCal.get(Calendar.DAY_OF_MONTH) &&
+                                year == selectedCal.get(Calendar.YEAR) &&
+                                month == selectedCal.get(Calendar.MONTH)
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .aspectRatio(1f)
+                                .padding(2.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    when {
+                                        isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                        else -> MaterialTheme.colorScheme.surface
+                                    }
+                                )
+                                .border(
+                                    0.5.dp,
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable(enabled = !isFuture) { onDateClick(cellCal) }
+                                .padding(4.dp)
+                        ) {
+                            Text(
+                                text = day.toString(),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
+                                color = when {
+                                    isFuture -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                    isToday -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                },
+                                modifier = Modifier.align(Alignment.TopStart)
+                            )
+
+                            if (!isFuture && (income != 0.0 || expense != 0.0)) {
+                                Text(
+                                    text = CurrencyUtils.formatAmountWithSignSmart(net, currencySim),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = when {
+                                        net > 0 -> appColors.positive
+                                        net < 0 -> appColors.dues
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.align(Alignment.BottomEnd)
+                                )
+                            }
+
+                            if (isToday) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary)
+                                        .align(Alignment.BottomStart)
+                                )
+                            }
+                        }
                     }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-fun MonthlyRedesignView(transactions: List<Transaction>, currencySim: String, selectedCal: Calendar) {
-    val currentYear = selectedCal.get(Calendar.YEAR)
-    val today = Calendar.getInstance()
-    val isCurrentYear = currentYear == today.get(Calendar.YEAR)
-    
-    val yearTxs = remember(transactions, currentYear, today) {
-        transactions.filter { 
-            val cal = Calendar.getInstance().apply { timeInMillis = it.dateTime }
-            cal.get(Calendar.YEAR) == currentYear && it.dateTime <= today.timeInMillis
-        }
-    }
-
-    val totalInc = remember(yearTxs) { yearTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount } }
-    val totalExp = remember(yearTxs) { yearTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount } }
-
-    val monthsToShow = remember(currentYear, today, yearTxs) {
-        val lastMonth = if (isCurrentYear) today.get(Calendar.MONTH) else 11
-        (lastMonth downTo 0).map { monthIndex ->
-            val monthCal = Calendar.getInstance().apply {
-                set(Calendar.YEAR, currentYear)
-                set(Calendar.MONTH, monthIndex)
-                set(Calendar.DAY_OF_MONTH, 1)
-                set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
-            }
-            val startMs = monthCal.timeInMillis
-            val endMs = (monthCal.clone() as Calendar).apply {
-                set(Calendar.DAY_OF_MONTH, getActualMaximum(Calendar.DAY_OF_MONTH))
-                set(Calendar.HOUR_OF_DAY, 23); set(Calendar.MINUTE, 59); set(Calendar.SECOND, 59); set(Calendar.MILLISECOND, 999)
-            }.timeInMillis
-            
-            val monthTxs = yearTxs.filter { it.dateTime in startMs..endMs }
-            Pair(startMs, monthTxs)
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(), 
-            contentPadding = PaddingValues(bottom = 222.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp)
-        ) {
-            items(monthsToShow) { (monthMs, txs) ->
-                ExpandableMonthCard(monthMs, txs, currencySim)
-            }
-        }
-    }
-}
-
-@Composable
-fun ExpandableMonthCard(monthMs: Long, transactions: List<Transaction>, currencySim: String) {
-    var expanded by remember { mutableStateOf(false) }
-    val income = transactions.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
-    val expense = transactions.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
-    
-    val monthCal = Calendar.getInstance().apply { timeInMillis = monthMs }
-    val monthNum = monthCal.get(Calendar.MONTH) + 1
-    val lastDay = monthCal.getActualMaximum(Calendar.DAY_OF_MONTH)
-    
-    Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface).animateContentSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(horizontal = Dimens.SpacingLarge, vertical = Dimens.SpacingMedium),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = SimpleDateFormat("MMMM", Locale.US).format(Date(monthMs)), 
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "$monthNum.1 - $monthNum.$lastDay",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.Gray
-                )
-            }
-            
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)) {
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = CurrencyUtils.formatAmount(income, currencySim),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color(0xFF2E7D32)
-                    )
-                    Text(
-                        text = CurrencyUtils.formatAmount(expense, currencySim),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color(0xFFC62828)
-                    )
-                    Text(
-                        text = CurrencyUtils.formatAmount(income - expense, currencySim),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.Gray
-                    )
                 }
-                Icon(
-                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.size(20.dp)
-                )
+                repeat(7 - week.size) {
+                    Spacer(modifier = Modifier.weight(1f).aspectRatio(1f))
+                }
             }
         }
-        
-        if (expanded) {
-            val weekRanges = remember(monthMs) {
-                val ranges = mutableListOf<Pair<Long, Long>>()
+    }
+}
+
+private data class MonthSummary(
+    val monthMs: Long,
+    val year: Int,
+    val month: Int,
+    val income: Double,
+    val expense: Double,
+    val net: Double
+)
+
+@Composable
+fun MonthlyRedesignView(
+    transactions: List<Transaction>,
+    currencySim: String,
+    selectedCal: Calendar,
+    customRange: Pair<Long, Long>?,
+    onMonthClick: (Calendar) -> Unit
+) {
+    val selectedYear = selectedCal.get(Calendar.YEAR)
+    val now = Calendar.getInstance()
+
+    val months = remember(transactions, selectedYear, customRange) {
+        val list = mutableListOf<MonthSummary>()
+        if (customRange != null) {
+            val start = Calendar.getInstance().apply { timeInMillis = customRange.first }
+            val end = Calendar.getInstance().apply { timeInMillis = customRange.second }
+            val cursor = Calendar.getInstance().apply {
+                set(Calendar.YEAR, start.get(Calendar.YEAR))
+                set(Calendar.MONTH, start.get(Calendar.MONTH))
+                set(Calendar.DAY_OF_MONTH, 1)
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val endMonth = Calendar.getInstance().apply {
+                set(Calendar.YEAR, end.get(Calendar.YEAR))
+                set(Calendar.MONTH, end.get(Calendar.MONTH))
+                set(Calendar.DAY_OF_MONTH, 1)
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            while (!cursor.after(endMonth)) {
+                val y = cursor.get(Calendar.YEAR)
+                val m = cursor.get(Calendar.MONTH)
+                val mStart = cursor.timeInMillis
+                val mEnd = (cursor.clone() as Calendar).apply {
+                    add(Calendar.MONTH, 1)
+                    add(Calendar.MILLISECOND, -1)
+                }.timeInMillis
+                val mTxs = transactions.filter { it.dateTime in mStart..mEnd }
+                val inc = mTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+                val exp = mTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
+                list.add(MonthSummary(mStart, y, m, inc, exp, inc - exp))
+                cursor.add(Calendar.MONTH, 1)
+            }
+            list.reversed()
+        } else {
+            val lastMonth = if (selectedYear == now.get(Calendar.YEAR)) now.get(Calendar.MONTH) else 11
+            for (m in lastMonth downTo 0) {
                 val cal = Calendar.getInstance().apply {
-                    timeInMillis = monthMs
+                    set(Calendar.YEAR, selectedYear)
+                    set(Calendar.MONTH, m)
                     set(Calendar.DAY_OF_MONTH, 1)
                     set(Calendar.HOUR_OF_DAY, 0)
                     set(Calendar.MINUTE, 0)
                     set(Calendar.SECOND, 0)
                     set(Calendar.MILLISECOND, 0)
                 }
-                val m = cal.get(Calendar.MONTH)
-                val firstDayOfWeek = cal.firstDayOfWeek
-
-                while (cal.get(Calendar.MONTH) == m) {
-                    val start = cal.timeInMillis
-                    val currentDayOfWeek = cal.get(Calendar.DAY_OF_WEEK)
-                    val daysUntilEndOfWeek = (firstDayOfWeek + 6 - currentDayOfWeek + 7) % 7
-                    
-                    val endCal = cal.clone() as Calendar
-                    endCal.add(Calendar.DAY_OF_MONTH, daysUntilEndOfWeek)
-                    
-                    if (endCal.get(Calendar.MONTH) != m) {
-                        endCal.set(Calendar.DAY_OF_MONTH, cal.getActualMaximum(Calendar.DAY_OF_MONTH))
-                    }
-                    endCal.set(Calendar.HOUR_OF_DAY, 23)
-                    endCal.set(Calendar.MINUTE, 59)
-                    endCal.set(Calendar.SECOND, 59)
-                    endCal.set(Calendar.MILLISECOND, 999)
-                    
-                    ranges.add(start to endCal.timeInMillis)
-                    
-                    cal.timeInMillis = endCal.timeInMillis
-                    cal.add(Calendar.MILLISECOND, 1)
-                }
-                ranges.reversed()
+                val mStart = cal.timeInMillis
+                val mEnd = (cal.clone() as Calendar).apply {
+                    add(Calendar.MONTH, 1)
+                    add(Calendar.MILLISECOND, -1)
+                }.timeInMillis
+                val mTxs = transactions.filter { it.dateTime in mStart..mEnd }
+                val inc = mTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
+                val exp = mTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
+                list.add(MonthSummary(mStart, selectedYear, m, inc, exp, inc - exp))
             }
-            
-            weekRanges.forEach { (startMs, endMs) ->
-                val weekTxs = transactions.filter { it.dateTime in startMs..endMs }
-                if (weekTxs.isNotEmpty()) {
-                    val wIncome = weekTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
-                    val wExpense = weekTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
-                    val sdf = SimpleDateFormat("dd.MM", Locale.US)
-                    
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.15f))
-                            .padding(horizontal = Dimens.SpacingLarge, vertical = 10.dp), 
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("${sdf.format(Date(startMs))} ~ ${sdf.format(Date(endMs))}", style = MaterialTheme.typography.bodySmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Text(CurrencyUtils.formatAmount(wIncome, currencySim).replace(".00", ""), color = Color(0xFF2E7D32), style = MaterialTheme.typography.bodySmall)
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(CurrencyUtils.formatAmount(wExpense, currencySim).replace(".00", ""), color = Color(0xFFC62828), style = MaterialTheme.typography.bodySmall)
-                                Text("Total ${CurrencyUtils.formatAmount(wIncome - wExpense, currencySim).replace(".00", "")}", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
-                            }
+        }
+        list
+    }
+
+    val maxValue = remember(months) {
+        months.maxOfOrNull { maxOf(it.income, it.expense) }?.coerceAtLeast(1.0) ?: 1.0
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = Dimens.SpacingLarge,
+            end = Dimens.SpacingLarge,
+            top = 4.dp,
+            bottom = 222.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        items(months, key = { it.monthMs }) { item ->
+            val monthCal = Calendar.getInstance().apply { timeInMillis = item.monthMs }
+            MonthOverviewCard(
+                monthName = SimpleDateFormat("MMMM", Locale.US).format(monthCal.time),
+                net = item.net,
+                income = item.income,
+                expense = item.expense,
+                maxValue = maxValue,
+                currencySim = currencySim,
+                onClick = { onMonthClick(monthCal) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MonthOverviewCard(
+    monthName: String,
+    net: Double,
+    income: Double,
+    expense: Double,
+    maxValue: Double,
+    currencySim: String,
+    onClick: () -> Unit
+) {
+    val appColors = LocalAppColors.current
+    SecondaryCard(modifier = Modifier.clickable { onClick() }) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = monthName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = CurrencyUtils.formatAmountWithSignSmart(net, currencySim),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = when {
+                        net > 0 -> appColors.positive
+                        net < 0 -> appColors.dues
+                        else -> MaterialTheme.colorScheme.onSurface
+                    }
+                )
+            }
+
+            MonthBar(fraction = (income / maxValue).toFloat(), color = appColors.positive)
+            MonthBar(fraction = (expense / maxValue).toFloat(), color = appColors.dues)
+
+            Text(
+                text = "In ${CurrencyUtils.formatAmountSmart(income, currencySim)} · Spent ${CurrencyUtils.formatAmountSmart(expense, currencySim)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun MonthBar(fraction: Float, color: Color) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+    ) {
+        if (fraction > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction.coerceIn(0f, 1f).coerceAtLeast(0.02f))
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(50))
+                    .background(color)
+            )
+        }
+    }
+}
+
+@Composable
+fun YearlyRedesignView(
+    transactions: List<Transaction>,
+    allTransactions: List<Transaction>,
+    activeBookId: Long?,
+    currencySim: String,
+    selectedCal: Calendar,
+    hasCustomRange: Boolean,
+    onMonthClick: (Calendar) -> Unit,
+    onYearClick: (Int) -> Unit
+) {
+    val appColors = LocalAppColors.current
+    val selectedYear = selectedCal.get(Calendar.YEAR)
+
+    val monthEntries = remember(transactions, selectedYear, hasCustomRange) {
+        if (hasCustomRange) {
+            val monthsPresent = transactions
+                .filter { !it.isBalanceCorrection && it.type == "EXPENSE" }
+                .groupBy { tx ->
+                    val c = Calendar.getInstance().apply { timeInMillis = tx.dateTime }
+                    c.get(Calendar.YEAR) * 12 + c.get(Calendar.MONTH)
+                }
+                .mapValues { (_, txs) -> txs.sumOf { it.amount } }
+                .toSortedMap()
+            monthsPresent.entries.map { (key, spend) ->
+                val y = key / 12
+                val m = key % 12
+                val cal = Calendar.getInstance().apply {
+                    set(Calendar.YEAR, y); set(Calendar.MONTH, m); set(Calendar.DAY_OF_MONTH, 1)
+                    set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                }
+                Triple(cal, spend, SimpleDateFormat("MMM", Locale.US).format(cal.time).take(1))
+            }
+        } else {
+            (0..11).map { month ->
+                val start = Calendar.getInstance().apply {
+                    set(Calendar.YEAR, selectedYear); set(Calendar.MONTH, month); set(Calendar.DAY_OF_MONTH, 1)
+                    set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                }
+                val end = (Calendar.getInstance().apply {
+                    timeInMillis = start.timeInMillis
+                    add(Calendar.MONTH, 1)
+                    add(Calendar.MILLISECOND, -1)
+                }).timeInMillis
+                val spend = transactions.filter {
+                    it.dateTime in start.timeInMillis..end && it.type == "EXPENSE" && !it.isBalanceCorrection
+                }.sumOf { it.amount }
+                Triple(start, spend, listOf("J","F","M","A","M","J","J","A","S","O","N","D")[month])
+            }
+        }
+    }
+
+    val maxSpend = remember(monthEntries) {
+        monthEntries.maxOfOrNull { it.second }?.coerceAtLeast(1.0) ?: 1.0
+    }
+    val highest = remember(monthEntries) {
+        monthEntries.maxByOrNull { it.second }
+    }
+
+    val otherYears = remember(allTransactions, activeBookId, selectedYear, hasCustomRange) {
+        if (hasCustomRange) emptyList()
+        else {
+            allTransactions
+                .filter { activeBookId == null || it.linkedBudgetBookId == activeBookId || it.linkedBudgetBookId == -1L }
+                .filter { !it.isBalanceCorrection && it.type != "TRANSFER" }
+                .groupBy { Calendar.getInstance().apply { timeInMillis = it.dateTime }.get(Calendar.YEAR) }
+                .map { (year, txs) ->
+                    val inc = txs.filter { it.type == "INCOME" }.sumOf { it.amount }
+                    val exp = txs.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+                    year to (inc - exp)
+                }
+                .filter { it.first != selectedYear }
+                .sortedByDescending { it.first }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = Dimens.SpacingLarge)
+            .padding(top = 4.dp, bottom = 222.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        SecondaryCard {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Spend by month · tap to open",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(130.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    monthEntries.forEach { (cal, spend, _) ->
+                        val fraction = (spend / maxSpend).toFloat().coerceIn(0f, 1f)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clickable { onMonthClick(cal) },
+                            contentAlignment = Alignment.BottomCenter
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .fillMaxHeight(fraction.coerceAtLeast(if (spend > 0) 0.03f else 0.01f))
+                                    .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                                    .background(
+                                        if (spend > 0) appColors.dues
+                                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+                                    )
+                            )
                         }
                     }
                 }
-            }
-        }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-    }
-}
 
-@Composable
-fun YearlyRedesignView(transactions: List<Transaction>, currencySim: String, selectedCal: Calendar) {
-    val currentYear = selectedCal.get(Calendar.YEAR)
-    val today = Calendar.getInstance()
-    
-    val yearTxs = remember(transactions, currentYear, today) {
-        transactions.filter { 
-            val cal = Calendar.getInstance().apply { timeInMillis = it.dateTime }
-            cal.get(Calendar.YEAR) == currentYear && it.dateTime <= today.timeInMillis
-        }
-    }
-
-    val totalInc = remember(yearTxs) { yearTxs.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount } }
-    val totalExp = remember(yearTxs) { yearTxs.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount } }
-
-    Column(modifier = Modifier.fillMaxSize().padding(Dimens.SpacingLarge), verticalArrangement = Arrangement.spacedBy(Dimens.SpacingLarge)) {
-        PrimaryCard {
-            Column(modifier = Modifier.padding(Dimens.SpacingLarge), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Year $currentYear Summary", style = MaterialTheme.typography.titleMedium)
-                Spacer(modifier = Modifier.height(Dimens.SpacingSmall))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    SummaryItem("Income", totalInc, Color(0xFF2E7D32), currencySim)
-                    SummaryItem("Expense", totalExp, Color(0xFFC62828), currencySim)
-                    SummaryItem("Net", totalInc - totalExp, MaterialTheme.colorScheme.primary, currencySim)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun ExpandableYearMonthCard(month: Int, transactions: List<Transaction>, currencySim: String) {
-    var expanded by remember { mutableStateOf(false) }
-    val inc = transactions.filter { it.type == "INCOME" && !it.isBalanceCorrection }.sumOf { it.amount }
-    val exp = transactions.filter { it.type == "EXPENSE" && !it.isBalanceCorrection }.sumOf { it.amount }
-    val monthName = SimpleDateFormat("MMMM", Locale.US).format(Calendar.getInstance().apply { set(Calendar.MONTH, month) }.time)
-
-    SecondaryCard(modifier = Modifier.animateContentSize()) {
-        Column(modifier = Modifier.padding(Dimens.SpacingMedium)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(monthName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Row(horizontalArrangement = Arrangement.spacedBy(Dimens.SpacingMedium), verticalAlignment = Alignment.CenterVertically) {
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text("+$currencySim${inc.toInt()}", color = Color(0xFF2E7D32), style = MaterialTheme.typography.labelSmall)
-                        Text("-$currencySim${exp.toInt()}", color = Color(0xFFC62828), style = MaterialTheme.typography.labelSmall)
-                    }
-                    IconButton(onClick = { expanded = !expanded }) {
-                        Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
-                    }
-                }
-            }
-            if (expanded) {
-                HorizontalDivider(modifier = Modifier.padding(vertical = Dimens.SpacingSmall))
-                transactions.forEach { tx ->
-                    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(tx.description.ifEmpty { tx.category }, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    monthEntries.forEach { (_, _, label) ->
                         Text(
-                            text = CurrencyUtils.formatAmountWithSign(tx.amount, "", tx.type).replace(".00", ""),
-                            color = if (tx.type == "INCOME") Color(0xFF2E7D32) else Color(0xFFC62828),
-                            style = MaterialTheme.typography.bodySmall
+                            text = label,
+                            modifier = Modifier.weight(1f),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
+
+                val highestText = if (highest != null && highest.second > 0.0) {
+                    val highestMonth = SimpleDateFormat("MMMM", Locale.US).format(highest.first.time)
+                    "Highest: $highestMonth, ${CurrencyUtils.formatAmountSmart(highest.second, currencySim)}"
+                } else {
+                    "Highest: None"
+                }
+                Text(
+                    text = highestText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
-    }
-}
 
-@Composable
-fun SummaryItem(label: String, value: Double, color: Color, currencySim: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        Text(CurrencyUtils.formatAmount(value, currencySim).replace(".00", ""), color = color, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        otherYears.forEach { (year, net) ->
+            SecondaryCard(modifier = Modifier.clickable { onYearClick(year) }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = year.toString(),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = CurrencyUtils.formatAmountWithSignSmart(net, currencySim),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = when {
+                            net > 0 -> appColors.positive
+                            net < 0 -> appColors.dues
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1252,4 +1509,3 @@ fun SearchResultsView(
         )
     }
 }
-
